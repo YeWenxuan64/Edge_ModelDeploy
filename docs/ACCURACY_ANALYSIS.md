@@ -276,7 +276,7 @@ QNN 精度分析由 `QnnAccuracyDebugger` 实现，核心是**双 DLC 逐张量�
 
 ### 3.1 图形解读
 
-![graph_accuracy_analysis.png](./graph_accuracy_analysis.png)
+![graph_accuracy_analysis.jpeg](./graph_accuracy_analysis.jpeg)
 
 - **节点（方框）**：每个分析项一个节点，标签颜色按**算子类型**区分（Netron 色板）。
 - **层名与输出张量**：显示当前图中的生产算子名，包含融合后的名称。
@@ -302,7 +302,7 @@ QNN 精度分析由 `QnnAccuracyDebugger` 实现，核心是**双 DLC 逐张量�
 
 **1. 区分多输出网络各输出的精度。** 对于检测/分割/多任务等**多输出网络**，逐层图表只能给出一个整体序列，难以分辨"到底是哪一路输出精度差"。可视化计算图把每个 **Output 终端节点**独立呈现并各自着色，可**直接对比各输出分支的累积精度**——哪一路输出节点偏红，就说明该任务/分支的量化损失更大，从而针对性地对该分支做混合量化或校准优化，而非笼统地处理整网。
 
-![graph_accuracy_analysis_output.png](./graph_accuracy_analysis_output.png)
+![graph_accuracy_analysis_output.jpeg](./graph_accuracy_analysis_output.jpeg)
 
 **2. 分析量化器对上游误差的"修复"。** 量化器（Quantize/Dequantize 节点）不仅会引入误差，其**取整/缩放行为有时也能"吸收"上游累积的微小误差**，使下游某层的累积精度反而回升。在计算图中，这种"先变红、下游又转绿"的**精度回升**会直观地体现在节点填充色上：若某量化器下游节点由红转绿，说明该量化器对上游误差起到了修复/抑制作用。这一现象在纯数值表格中不易察觉，而在着色计算图中一目了然，有助于判断哪些量化器是"误差源"、哪些是"误差缓冲"，为混合量化时保留/裁剪子图提供依据。
 

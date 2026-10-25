@@ -1770,20 +1770,28 @@ class QnnTruncatedAccuracyAnalysis:
         pool_aborted = False
         try:
             with ProcessPoolExecutor(max_workers=self.stage_max_workers['converter']) as pool:
-                idx_of = {pool.submit(QnnSdkTools.convert_one, job): idx
-                          for idx, job in enumerate(jobs)}
-                with _tqdm.tqdm(total=len(jobs), desc='single[trunc 1/3 converter]',
-                                unit='it', ncols=110, file=sys.stderr) as bar:
-                    for future in as_completed(idx_of):
-                        idx = idx_of[future]
-                        try:
-                            rc, reason = future.result()
-                            results[idx] = self._stage_result(infos[idx], 'converter', rc=rc, reason=reason)
-                        except BrokenProcessPool:
-                            raise
-                        except Exception:
-                            results[idx] = self._exception_result(infos[idx], 'converter')
-                        bar.update(1)
+                try:
+                    idx_of = {pool.submit(QnnSdkTools.convert_one, job): idx
+                              for idx, job in enumerate(jobs)}
+                    with _tqdm.tqdm(total=len(jobs), desc='single[trunc 1/3 converter]',
+                                    unit='it', ncols=110, file=sys.stderr) as bar:
+                        for future in as_completed(idx_of):
+                            idx = idx_of[future]
+                            try:
+                                rc, reason = future.result()
+                                results[idx] = self._stage_result(infos[idx], 'converter', rc=rc, reason=reason)
+                            except BrokenProcessPool:
+                                raise
+                            except Exception:
+                                results[idx] = self._exception_result(infos[idx], 'converter')
+                            bar.update(1)
+                except BrokenProcessPool:
+                    # Windows/Python 3.10 的满管道可能堵住池退出；关读端使发送线程结束。
+                    if sys.platform == 'win32':
+                        reader = getattr(getattr(pool, '_call_queue', None), '_reader', None)
+                        if reader is not None:
+                            reader.close()
+                    raise
         except BrokenProcessPool:
             pool_aborted = True
 
@@ -2448,6 +2456,8 @@ class QnnTruncatedAccuracyAnalysis:
         nm.ir_version = m.ir_version
         out_onnx.parent.mkdir(parents=True, exist_ok=True)
         onnx.save(nm, str(out_onnx))
+
+
 
 
 class NetronGraphLayout:
@@ -3521,7 +3531,6 @@ class NetronGraphLayout:
             curve(x1, y1)
         data += f'L{x1:.1f},{y1:.1f}'
         return data
-
 
 class AccuracyGraph:
     """将 RKNN/QNN 层精度渲染为纵向 DAG 的自包含 HTML。
