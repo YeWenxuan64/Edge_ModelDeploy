@@ -817,7 +817,7 @@ def find_hybrid_subgraph_nodes(model:onnx.ModelProto, custom_hybrid:list[list[st
     return sorted(middle)
 
 
-def get_onnx_model_info(tmp_onnx_path:str) -> dict|None:
+def get_onnx_model_info(onnx_model_or_path:onnx.ModelProto|str) -> dict|None:
     """
     获取ONNX模型的输入输出信息
     
@@ -841,13 +841,18 @@ def get_onnx_model_info(tmp_onnx_path:str) -> dict|None:
             ]
         }
     """
+
+    if isinstance(onnx_model_or_path, onnx.ModelProto):
+        model = onnx_model_or_path
+        
+    else:
+        try:
+            # 加载ONNX模型
+            model = onnx.load_model(onnx_model_or_path, load_external_data=False)
+        except Exception as e:
+            print(f"Error reading ONNX model: {str(e)}")
+            return None
     
-    try:
-        # 加载ONNX模型
-        model = onnx.load_model(tmp_onnx_path)
-    except Exception as e:
-        print(f"Error reading ONNX model: {str(e)}")
-        return None
     
     # 获取输入信息
     inputs = []

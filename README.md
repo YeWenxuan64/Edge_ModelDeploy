@@ -34,7 +34,7 @@
 | **ONNX → QNN** | `utilities/onnx_to_qnn.py` | Windows / Linux（Python 3.10） | `.bin`（HTP context binary） |
 | **ONNX → QDQ-ONNX（AIMET）** | `utilities/onnx_aimet_quant.py` | 仅 Linux（Python 3.10） | QDQ `.onnx` + encodings |
 | **校准数据集生成** | `utilities/dataset_preprocess.py` | Windows / Linux | 裁剪 / 推理后的数据集索引 `.txt` |
-| **量化精度分析** | `utilities/accuracy_debugger.py` | 随对应转换工具 | 统计图 `.png` + 计算图 `.html` + 精度 `.csv` |
+| **量化精度分析** | `utilities/accuracy_debugger.py` | 随对应转换工具 | 统计图 `.png` + 计算图 `.html` |
 
 
 ## 🧪 支持矩阵
@@ -270,7 +270,10 @@ Edge_ModelDeploy/
 │   ├── onnx_to_qnn.py               # ONNX -> QNN 转换（Qualcomm）
 │   ├── onnx_aimet_quant.py          # AIMET 2.x 后训练量化（PTQ）-> QDQ ONNX + encodings
 │   ├── dataset_preprocess.py        # 量化数据集预处理（YOLO 裁剪 / 模型批处理）
-│   ├── accuracy_debugger.py         # 量化精度分析（逐层对比 + 可视化计算图，RKNN/QNN 共用）
+│   ├── accuracy_debugger.py         # 量化精度分析入口（RKNN/QNN 调试器 + DLC 编码内省 CLI）
+│   ├── onnx_accuracy_debugger.py    # ONNX 侧精度分析（FP32 vs QDQ 逐张量对比，供 AIMET 量化器使用）
+│   ├── draw_accuracy_analysis.py    # 精度可视化（统计图 + Netron 风格计算图渲染）
+│   ├── accuracy_analysis_utils.py   # 精度分析共用工具（CSV 读写、张量图构建）
 │   ├── utils.py                     # 通用工具函数
 │   ├── qairt/                       # Qualcomm AI Runtime SDK # 需自行下载放入
 │   └── tmp/                         # 转换与分析的临时工作目录（转换时生成）
@@ -300,7 +303,7 @@ Edge_ModelDeploy/
 | 文档 | 能查到什么 |
 |------|-----------|
 | [工具链使用指南](./docs/TOOLUSE.md) | 创建转换工程、`OnnxToRKNN` / `OnnxToQNN` / `AimetOnnxQuantizer` 的全部接口与参数、混合量化、数据集工具、`mean_rgb` / `std_rgb` 归一化语义、量化算法对比 |
-| [量化精度分析指南](./docs/ACCURACY_ANALYSIS.md) | 精度指标含义、RKNN / QNN 两条路径的分析流程与输出文件、统计图与 Netron 风格计算图解读、分析之后的优化路径 |
+| [量化精度分析指南](./docs/ACCURACY_ANALYSIS.md) | 精度指标含义、RKNN / QNN / AIMET 三条路径的分析流程与输出文件、统计图与 Netron 风格计算图解读、分析之后的优化路径 |
 
 
 ## ⚠️ 局限性

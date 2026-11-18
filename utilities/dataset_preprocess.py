@@ -353,15 +353,15 @@ def process_predictions(output: np.ndarray, input_size:tuple[int, int]) -> list[
 
 class GenYoloCroppedDataset:
     def __init__(self, dataset_path:str, output_dir_name:str='cropped_images'):
-        current_dir = os.path.dirname(os.path.abspath(__file__)) # 获取当前文件所在目录的绝对路径
-        self.tmp_dir = Path(os.path.join(current_dir, 'tmp')) # 构建tmp目录的绝对路径
+        current_dir = Path(__file__).resolve().parent
+        self.tmp_dir = current_dir / 'tmp'
 
-        self.yolo_model_path = os.path.join(current_dir, 'yolo26s_f16([[640,640]],[[1,300,6]]).onnx')
+        self.yolo_model_path = current_dir / 'yolo26s_f16([[640,640]],[[1,300,6]]).onnx'
         self.dataset_path = Path(dataset_path).resolve()
         self.output_dir_name = output_dir_name
         self.file_or_dir_to_clean = []
 
-        self.another_args_list:list[tuple[str, str, str, str, list[int|float,], list[int|float,]]] = []
+        self.another_args_list:list[tuple[Path, str, str, str, list[int|float,], list[int|float,]]] = []
 
         self.human_list = [0]
         self.animal_list = [14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 77]
@@ -385,17 +385,17 @@ class GenYoloCroppedDataset:
             raise ValueError("output_format must be '.npy' or '.raw'")
 
         another_model_path = Path(another_model_path).resolve()
-        self.another_args_list.append((str(another_model_path), process_target, output_shape, output_format, rgb_mean, rgb_std))
+        self.another_args_list.append((another_model_path, process_target, output_shape, output_format, rgb_mean, rgb_std))
         
     @staticmethod
-    def postprocess_by_another_model(another_model_path:str, image_path_list:list[str], output_shape, output_format, mean_rgb, std_rgb) -> list[str]:
-        onnx_executor = OnnxExecutor(another_model_path)
+    def postprocess_by_another_model(another_model_path:Path, image_path_list:list[Path], output_shape, output_format, mean_rgb, std_rgb) -> list[Path]:
+        onnx_executor = OnnxExecutor(str(another_model_path))
         input_sizes = onnx_executor.get_input_shapes()[0][2:4][::-1]
 
-        output_path_list = []
+        output_path_list:list[Path] = []
         write_buffer:list[tuple[np.ndarray, str]] = []
         for image_path in image_path_list:
-            image = cv2.imread(image_path)
+            image = cv2.imread(str(image_path))
             cv2.imshow('image', image)
             cv2.waitKey(1)
             input_tensor, scale, x_offset, y_offset = preprocess_image(image, input_sizes, mean_rgb=mean_rgb, std_rgb=std_rgb)
@@ -412,9 +412,9 @@ class GenYoloCroppedDataset:
             elif output_shape == 'nhwc':
                 output = output.transpose(0, 2, 3, 1)
 
-            output_path = str(Path(image_path).with_suffix(output_format))
+            output_path = image_path.with_suffix(output_format)
 
-            write_buffer.append((output, output_path))
+            write_buffer.append((output, str(output_path)))
             output_path_list.append(output_path)
 
             if len(write_buffer) >= 16:
@@ -429,41 +429,38 @@ class GenYoloCroppedDataset:
         onnx_executor.release()
         return output_path_list
 
-    def prepare_work_dir(self) -> tuple[list[str], str]:
+    def prepare_work_dir(self) -> tuple[list[Path], Path]:
         self.tmp_dir.mkdir(parents=True, exist_ok=True) # 创建tmp目录
         # 创建输出目录
 
-        output_dir = os.path.join(self.tmp_dir, self.output_dir_name)
-        os.makedirs(output_dir, exist_ok=True)
+        output_dir = self.tmp_dir / self.output_dir_name
+        output_dir.mkdir(parents=True, exist_ok=True)
 
         # 读取图片路径列表
-        image_path_set = set()
+        image_path_set:set[Path] = set()
         with open(self.dataset_path, 'r', encoding='utf-8') as f:
             for line in f:
                 line_s = line.strip()
                 if line_s:
-                    image_path_set.add(str(Path(line_s)))
+                    image_path_set.add(Path(line_s))
 
         # 构建完整图片路径
-        dataset_dir = str(self.dataset_path.parent)
-        full_img_path_list = [os.path.join(dataset_dir, img_path) for img_path in image_path_set]
+        dataset_dir = self.dataset_path.parent
+        full_img_path_list = [dataset_dir / img_path for img_path in image_path_set]
 
-        input_images_dir = os.path.join(self.tmp_dir, 'input_images')
-        os.makedirs(input_images_dir, exist_ok=True)
+        input_images_dir = self.tmp_dir / 'input_images'
+        input_images_dir.mkdir(parents=True, exist_ok=True)
 
         # 遍历图片输入列表并复制文件
-        count_copied_files: dict[str, int] = {}
+        count_copied_files:dict[Path, int] = {}
 
         for i, src_path in enumerate(full_img_path_list):
-            parent_dir = os.path.dirname(src_path)
-            file_name = os.path.basename(src_path) # 获取文件名（例如 'img1.jpg'）
-
-            dst_path = os.path.join(input_images_dir, file_name) # 拼接目标路径
+            dst_path = input_images_dir / src_path.name # 拼接目标路径
             full_img_path_list[i] = dst_path
-            
+
             try:
                 shutil.copy2(src_path, dst_path) # 执行复制操作
-                count_copied_files[parent_dir] = count_copied_files.get(parent_dir, 0) + 1
+                count_copied_files[src_path.parent] = count_copied_files.get(src_path.parent, 0) + 1
 
             except Exception as e:
                 print(f"failed to copy {src_path}: {e}")
@@ -477,10 +474,10 @@ class GenYoloCroppedDataset:
         return full_img_path_list, output_dir
 
     def crop_and_save(self, image: np.ndarray, boxes: list[list[int, int, int, int, int, float]],
-                        scale: float, x_offset: int, y_offset: int, output_dir: str, image_name: str) -> tuple[list[np.ndarray], list[str]]:
-        
+                        scale: float, x_offset: int, y_offset: int, output_dir: Path, image_name: str) -> tuple[list[np.ndarray], list[Path]]:
+
         """裁剪并保存检测结果"""
-        saved_paths = []
+        saved_paths:list[Path] = []
         display_image = image.copy()  # 创建显示用的图像副本
         cropped_images:list[np.ndarray] = []
 
@@ -515,10 +512,10 @@ class GenYoloCroppedDataset:
             
             # 裁剪并保存
             cropped = image[y1:y2, x1:x2]
-            output_path = os.path.join(output_dir, f"{image_name}_crop_{i}.jpg")
+            output_path = output_dir / f"{image_name}_crop_{i}.jpg"
 
             cropped_images.append(cropped)
-            saved_paths.append(os.path.abspath(output_path))
+            saved_paths.append(output_path.resolve())
 
         # 显示带有边界框的图像
         cv2.imshow('Detection Results', display_image)
@@ -526,14 +523,14 @@ class GenYoloCroppedDataset:
         
         return cropped_images, saved_paths
 
-    def yolo_crop(self, full_img_path_list:list[str], output_dir:str) -> list[list[str, str]]:
-        onnx_executor = OnnxExecutor(self.yolo_model_path)
+    def yolo_crop(self, full_img_path_list:list[Path], output_dir:Path) -> list[list[Path]]:
+        onnx_executor = OnnxExecutor(str(self.yolo_model_path))
         input_sizes = onnx_executor.get_input_shapes()[0][2:4][::-1]
-        all_cropped_paths:list[list[str, str]] = []
+        all_cropped_paths:list[list[Path]] = []
 
         write_buffer:list[tuple[np.ndarray, str]] = []
         for image_path in full_img_path_list:
-            image = cv2.imread(image_path) # 读取图片
+            image = cv2.imread(str(image_path)) # 读取图片
             if image is None:
                 print(f"无法读取图片: {image_path}")
                 continue
@@ -545,12 +542,12 @@ class GenYoloCroppedDataset:
 
             if results:
                 # 裁剪并保存
-                image_name = Path(image_path).stem
+                image_name = image_path.stem
 
                 cropped_images, cropped_paths = self.crop_and_save(image, results, scale, x_offset, y_offset, output_dir, image_name)
 
                 if cropped_paths:
-                    write_buffer.extend(list(zip(cropped_images, cropped_paths)))
+                    write_buffer.extend([(cropped_image, str(cropped_path)) for cropped_image, cropped_path in zip(cropped_images, cropped_paths)])
 
                     if len(write_buffer) >= 8:
                         NumpySaver.save_numpy_array(write_buffer, output_format="image")
@@ -568,7 +565,7 @@ class GenYoloCroppedDataset:
 
         return all_cropped_paths
 
-    def generate(self, swap_image_pair:bool=False, save_original_path_pair:bool=False) -> str|tuple[str, str]:
+    def generate(self, swap_image_pair:bool=False, save_original_path_pair:bool=False) -> Path|tuple[Path, Path]:
         """
         Args:
             swap_image_pair (bool, optional): 是否交换得到的输入和输出图片对. Defaults to False.
@@ -578,7 +575,7 @@ class GenYoloCroppedDataset:
             save_original_path_pair (bool, optional): 是否保存原始图片路径对, 在 set_postprocess_by_another_model 后可用. Defaults to False.
 
         Returns:
-            str: 生成的数据集路径文本文件的路径
+            Path: 生成的数据集路径文本文件的路径
         """
 
         full_img_path_list, output_dir = self.prepare_work_dir()
@@ -592,7 +589,7 @@ class GenYoloCroppedDataset:
             for i, (another_model_path, process_target, output_shape, output_format, mean_rgb, std_rgb) in enumerate(self.another_args_list):
                 print(f"Processing by another model: {another_model_path} ...")
 
-                process_path_list:list[str] = []
+                process_path_list:list[Path] = []
                 if process_target == 'input': # 匹配裁切前的图片
                     index = 0
                 elif process_target == 'output': # 匹配裁切后的图片
@@ -609,7 +606,7 @@ class GenYoloCroppedDataset:
         cv2.destroyAllWindows()
     
         # 保存裁剪图片的路径列表
-        output_txt = str(self.tmp_dir / str(self.output_dir_name + '_list.txt'))
+        output_txt = self.tmp_dir / f"{self.output_dir_name}_list.txt"
         self.file_or_dir_to_clean.append(output_txt)
 
         with open(output_txt, 'w', encoding='utf-8') as f:
@@ -622,7 +619,7 @@ class GenYoloCroppedDataset:
 
 
         if save_original_path_pair:
-            original_output_txt = str(self.tmp_dir / str(self.output_dir_name + '_original_list.txt'))
+            original_output_txt = self.tmp_dir / f"{self.output_dir_name}_original_list.txt"
             self.file_or_dir_to_clean.append(original_output_txt)
 
             with open(original_output_txt, 'w', encoding='utf-8') as f:

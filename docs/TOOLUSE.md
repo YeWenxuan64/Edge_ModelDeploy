@@ -243,7 +243,6 @@ quantizer = AimetOnnxQuantizer(
     quantized_model_path='models/yourmodel_q.onnx', # 输出 QDQ ONNX（None 默认同目录 *_qdq.onnx）
     dataset_path='datasets/datasets.txt',           # 校准图片列表 txt；为 None 时改用 use_custom_calibration_data
     config_file=None,                               # AIMET quantsim_config 路径或别名（'default'/'htp_v68'...）
-    fold_batch_norms=True,                          # 是否先做 BatchNorm 折叠
 )
 
 quantizer.set_quantization_method(
@@ -265,7 +264,7 @@ quantizer.set_quantization_method(
 #     custom_calibration_data_path='path/to/calibration_data.txt',
 #     dataset_tensor_order='nhwc',       # 张量布局 'nhwc' / 'nchw'
 # )
-# 可选：精度分析（FP32 vs 量化输出对比）
+# 可选：精度分析（生成 FP32 vs QDQ 逐层报告）
 # quantizer.set_do_accuracy_analysis(['img1.jpg'])
 
 # 执行：数据集校准 -> AIMET 量化 -> 导出 QDQ ONNX + encodings
@@ -296,6 +295,7 @@ qdq_path, enc_path = quantizer.convert(
 ### 输出产物
 - **QDQ ONNX**（`{quantized_model_path}`）：带 Q/DQ 节点的量化图，可直接 ONNX 部署或转 RKNN / QNN
 - **encodings JSON**（v2.0.0）：量化编码；可作为 QNN 的外置量化器使用（经 `OnnxToQNN.set_use_aimet()` 接入）
+- **精度分析产物**（调用 `set_do_accuracy_analysis()` 时）：`utilities/tmp/<模型名>_to_qdq_onnx/` 下 `onnx_accuracy_analysis/` 逐层 CSV、统计图 `onnx_accuracy_analysis_summary.png`、计算图 `onnx_graph_accuracy_analysis.html`
 
 > 数据集 txt 格式与 `OnnxToQNN` / `OnnxToRKNN` 完全一致：每行一个样本、多输入图片路径空格分隔、相对路径基于 txt 所在目录、letterbox 预处理。
 
@@ -519,7 +519,7 @@ dataset_list_path = generator.generate()
 
 ### `generate()` 返回值
 
-- 默认返回配对数据集索引文件的路径字符串（`.txt`），每行格式：
+- 默认返回配对数据集索引文件的路径（`Path`，`.txt`），每行格式：
 
 ```
 /path/to/full_image.jpg   /path/to/cropped_image.jpg

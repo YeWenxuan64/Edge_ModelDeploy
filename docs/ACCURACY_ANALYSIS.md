@@ -5,12 +5,13 @@
 模型量化（INT8/INT4）虽然能大幅降低模型体积和推理延迟，但不可避免地会引入精度损失。<br>
 **精度分析**的作用是：对同一张输入图片，逐层对比 **浮点模型（Golden）** 与 **量化模型（Quantized）** 的中间张量输出，以定位量化损失最大的层，为后续优化（混合量化、调整量化算法、校准数据集优化等）提供数据依据。
 
-本工具链为 **RKNN** 和 **QNN** 两条转换路径均提供了精度分析能力：
+本工具链为 **RKNN**、**QNN**、**AIMET（QDQ-ONNX）** 三条转换路径均提供了精度分析能力：
 
 | 转换工具 | 精度分析引擎 | 在本工具链的构造 | 触发方式 |
 |---------|------------|---------|---------|
 | `OnnxToRKNN` | RKNN Toolkit2 内置的 `rknn.accuracy_analysis()` | 直接调用 RKNN Toolkit2 内置的 `rknn.accuracy_analysis()` | 调用转换工具示例的方法 `set_do_accuracy_analysis()` 并传入图片 |
 | `OnnxToQNN` | QAIRT `qnn-net-run`：双 DLC 对比（`entire`）+ 逐层截断单算子（`single`） | `QnnAccuracyDebugger`：`entire` 让 Golden DLC（CPU 后端）与量化 DLC 各跑一次 `qnn-net-run --debug` 后逐张量对比；`single` 由 `QnnTruncatedAccuracyAnalysis` 逐层切出单算子子图、单独编译推理后与 Golden 同层比对 | 调用转换工具示例的方法 `set_do_accuracy_analysis()` 并传入图片 |
+| `AimetOnnxQuantizer` | ONNX 双模型逐张量对比：整图累计（`entire`）+ 逐层单算子截断（`single`） | `ONNXAccuracyDebugger`：Golden（FP32）与 QDQ ONNX 各跑一次全输出探针推理后逐张量对比；`single` 为每个算子构造单算子模型（权重/偏置/输出激活量化、输入保持浮点）与 Golden 同层比对 | 调用转换工具的方法 `set_do_accuracy_analysis()` 并传入图片 |
 
 
 ### 关注的指标
@@ -239,7 +240,7 @@ QNN 精度分析由 `QnnAccuracyDebugger` 实现，核心是**双 DLC 逐张量�
 
 ### 2.4 可视化图表解读
 
-`qnn_accuracy_analysis_summary.png` 由统一的 `plot_accuracy_summary()` 生成，包含两个子图（指标含义参见[概述 · 关注的指标](#关注的指标)）：
+`qnn_accuracy_analysis_summary.png` 由统一的`utilities/draw_accuracy_analysis.py`中的 `plot_accuracy_summary()` 函数生成，包含两个子图（指标含义参见[概述 · 关注的指标](#关注的指标)）：
 
 **上图 — 欧氏距离（Euclidean Distance）& MSE（单层柱状 + 累计折线）**
 - 蓝色折线：每层的**累计**欧氏距离（`entire euc`），折线陡升处即误差累计量级突然增大的区域
@@ -262,14 +263,15 @@ QNN 精度分析由 `QnnAccuracyDebugger` 实现，核心是**双 DLC 逐张量�
 
 逐层柱状图/折线图（见 [1.5](#15-可视化图表解读)、[2.4](#24-可视化图表解读)）适合定位"哪一层精度差"，但无法直观看出**误差在整张网络中如何沿数据流传播**。为此，工具链额外提供 **Netron 风格的可视化计算图**，把整个网络以"方框节点 + 箭头连线"的 DAG 呈现，并按**累积精度**着色，一眼即可看出精度损失从哪一层开始、向哪些下游扩散。
 
-该能力由 `utilities/accuracy_debugger.py` 中的 `AccuracyGraph` 类实现，**RKNN 与 QNN 两条路径共用同一套渲染逻辑**，仅数据来源不同：
+该能力由 `utilities/draw_accuracy_analysis.py` 中的 `AccuracyGraph` 类实现，**RKNN 与 QNN 两条路径共用同一套渲染逻辑**，仅数据来源不同：
 
-`AccuracyGraph` 负责模型数据适配、指标与名称、节点样式和 HTML 输出，通过组合调用 `NetronGraphLayout` 计算分层、排序、坐标和连接曲线。布局类只接收内部节点标识、邻接关系与尺寸间距。
+`AccuracyGraph` 负责模型数据适配、指标与名称、节点样式和 HTML 输出，通过组合调用 `NetronGraphLayout`（与AccuracyGraph在同一文件）计算分层、排序、坐标和连接曲线。布局类只接收内部节点标识、邻接关系与尺寸间距。
 
 | 转换路径 | 数据源 | 触发入口 | 输出文件 |
 |---------|--------|---------|---------|
 | RKNN | `RknnAccuracyDebugger.read_error_analysis()`（解析 `snapshot/error_analysis.txt`，含 `entire` 与 `single`） | `render_combined_report()`（统计图与计算图一并输出） | `rknn_graph_accuracy_analysis.html` |
 | QNN | `QnnAccuracyDebugger.load_accuracy_analysis_csv()`（精度 CSV，`entire` + `single`） | `draw_network_analysis(accuracy)`（由 `render_combined_report()` 调用） | `qnn_graph_accuracy_analysis.html` |
+| AIMET | `ONNXAccuracyDebugger.load_accuracy_analysis_csv()`（精度 CSV，`entire` + `single`，以 golden ONNX 为结构参考） | `render_combined_report()` | `onnx_graph_accuracy_analysis.html` |
 
 > QNN 侧默认以**量化 DLC 为视角**渲染网络图 —— 节点全集、算子类型与连线均由量化 DLC 反射得到，精度中缺失的层照常绘制、指标留空；DLC 信息不可用时回退到 ONNX 视角。
 
@@ -333,5 +335,5 @@ QNN 精度分析由 `QnnAccuracyDebugger` 实现，核心是**双 DLC 逐张量�
 1. **RKNN 相关工具（含精度分析）仅支持 Linux 环境**；QNN 转换与精度分析在 **Windows 与 Linux 均可运行**（Windows x86 无 HTP 执行后端，量化模型的精度分析自动退化为 CPU 后端，HTP 后端端到端精度建议在 Linux / 目标设备上验证）。
 2. **如果未设置 `accuracy_analysis_picture_list` 或设为 `None`** — 精度分析将被跳过，不影响正常转换流程。
 3. **精度分析会显著增加转换时间** — `entire` 需要对同一输入在未量化和量化模型上分别做一次完整推理，耗时约为正常转换的 2~3 倍。
-4. **精度分析结果保存在 `utilities/tmp/<模型名>_to_rknn/` 与 `utilities/tmp/<模型名>_to_qnn/` 工作子目录** — 建议每次分析后保存图表以便对比不同量化配置的效果。
+4. **精度分析结果保存在 `utilities/tmp/<模型名>_to_rknn/`、`utilities/tmp/<模型名>_to_qnn/` 与 `utilities/tmp/<模型名>_to_qdq_onnx/` 工作子目录** — 建议每次分析后保存图表以便对比不同量化配置的效果。
 5. **所有精度分析结果在调用 `clean()` 前均可查阅** — `clean()` 会清空对应工作子目录下的临时文件，如需保留分析结果请在调用前手动备份。
