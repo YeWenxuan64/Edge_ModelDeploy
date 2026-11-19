@@ -30,23 +30,23 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator
 
 import numpy as np
-import cv2
 import onnx
 import onnxslim
 from onnxslim.utils import summarize_model, print_model_info_as_table
 
 import aimet_onnx
 from aimet_onnx.quantsim import QuantizationSimModel
-from aimet_onnx.common.defs import QuantScheme, qtype
+from aimet_onnx.common.defs import qtype
 from aimet_onnx.batch_norm_fold import fold_all_batch_norms_to_weight
 from aimet_onnx.cross_layer_equalization import equalize_model
 from aimet_onnx.utils import duplicate_shared_initializers
 
-# utils.py 共享的子图节点搜索 / 归一化烘焙（与 onnx_to_qnn 的 QAIRT overrides / modify_onnx_model 同一实现）
+
 current_dir = Path(__file__).parent.resolve()
 sys.path.append(str(current_dir))
-from utils import letterbox_image, sanitize_name, parse_bitwidth, clean_files_or_dirs, read_dataset_txt_to_list
+from utils import sanitize_name, parse_bitwidth, clean_files_or_dirs
 from utils import get_onnx_model_info, find_hybrid_subgraph_nodes, normalize_onnx_model
+from dataset_preprocess import DatasetPreparator
 
 
 class AimetQuantsimConfig:
@@ -286,8 +286,7 @@ class AimetOnnxQuantizer:
         # 临时工作目录：默认 utilities/tmp onnx_to_qnn 的 utilities/tmp 一致）
         tmp_dir = Path(__file__).resolve().parent / 'tmp'
         self.tmp_work_dir = tmp_dir / f"{sanitize_model_name}_to_qdq_onnx"
-        self.tmp_work_dir.mkdir(parents=True, exist_ok=True)
-
+        
         self.modified_model_path = self.tmp_work_dir / f"{sanitize_model_name}.onnx"
 
         if quantized_model_path is not None:
@@ -297,25 +296,20 @@ class AimetOnnxQuantizer:
             self.quantized_model_path = self.tmp_work_dir / f"{self.model_path.stem}_qdq.onnx"
 
         # dataset_path 可为 None：此时默认走自定义校准集（use_custom_calibration_data）
-        if dataset_path is not None:
+        self.dataset_path = dataset_path
+        if self.dataset_path is not None:
             self.dataset_path = Path(dataset_path).resolve()
 
-        else:
-            self.dataset_path = None
+        self.custom_calibration_data_path:Path|None = None
+
+        self.accuracy_analyzer = None
+        self.file_or_dir_to_clean:list = []
+        self.file_or_dir_to_clean.append(self.tmp_work_dir)
+        self.model_info:dict|None = None
 
         # 位宽 / 偏置位宽由 set_quantization_method 设置（默认 w8a8）
         self.set_quantization_method()
-        # 校准方法以构造参数 quant_scheme 为准
-
         self.config_file = config_file
-
-        # 与 OnnxToQNN / OnnxToRKNN 对齐的配置项
-        self.accuracy_analysis_picture_list:list|None = None
-        self.accuracy_analyzer = None
-
-        # 与 OnnxToQNN.clean() 一致：用列表记录本次量化产生的临时文件/目录，
-        self.file_or_dir_to_clean:list = []
-        self.file_or_dir_to_clean.append(self.tmp_work_dir)
 
         # 子图混合量化配置（[input_tensor, output_tensor] 列表 + 位宽）
         self.hybrid_subgraphs:list|None = None
@@ -323,49 +317,47 @@ class AimetOnnxQuantizer:
         self.hybrid_act_bitwidth = 16
         self.hybrid_float_bitwidth:int|None = None
 
-        # 自定义校准数据（.raw/.npy 张量数据集 txt；use_custom_calibration_data 设置）
-        self.custom_calibration_data_path:Path|None = None
-        self.custom_data_tensor_order = "nhwc"
-
-        # 模型输入/输出信息（get_onnx_model_info 结果；convert() 开始即加载，
-        # 各方法（校准 / 精度分析等）均可访问）
-        self.model_info:dict|None = None
-
         # AIMET 2.x QuantizationSimModel（quantize() 后有效）
         self.sim:QuantizationSimModel|None = None
 
     def set_quantization_method(self, quant_method:str='tf_enhanced', bitwidth:str='w8a8', param_quant_schema:str='symmetric', act_quant_schema:str='asymmetric', use_cle_algorithm:bool=False):
         """
-        设置量化方案、位宽与权重/激活对称性（convert() 前调用）。
-
-        bias 固定以 int32 导出，无需配置。
-
         Args:
-            quant_method: AIMET 方案，'min_max'/'tf_enhanced'/'percentile'，
-                也接受别名（'min-max'/'minmax'/'tf'/'tf-enhanced'）。
-                传 'sequential_mse'（或 'sequential-mse'）启用 Sequential MSE：
-                逐层搜索并冻结最优权重编码（候选数默认 20，内部强制 min_max 方案） str
-            bitwidth: 位宽 'w<W>a<A>'，如 'w8a8'/'w8a16' str
-            param_quant_schema: 权重对称性，'asymmetric'/'symmetric'/'unsignedsymmetric'。
-                默认 'symmetric'（AIMET/HTP 惯例，权重对称） str
-            act_quant_schema: 激活对称性，'asymmetric'/'symmetric'/'unsignedsymmetric'。
-                默认 'asymmetric' str
-            use_cle_algorithm: 是否启用 Cross-Layer Equalization（CLE）；启用时由
-                equalize_model 一并执行 HighBiasFold 偏置修正，无需单独传参，默认 False bool
+            quant_method (str): AIMET quantization scheme.
+                - Available options: 'min_max', 'tf_enhanced', 'percentile'.
+                - Aliases are also accepted: 'min-max'/'minmax'/'tf'/'tf-enhanced'.
+                - Passing 'sequential_mse' (or 'sequential-mse') enables Sequential MSE,
+                  which searches for and freezes the optimal weight encoding layer by layer
+                  (default candidate count is 20; internally forces the 'min_max' scheme).
+
+            bitwidth (str): Quantization bitwidth configuration in format 'w<W>a<A>',
+                where W is weight bitwidth and A is activation bitwidth.
+                - Available options: 'w4a8', 'w4a16', 'w8a8', 'w8a16', 'w16a16'.
+                - Default: 'w8a8'.
+
+            param_quant_schema (str): Parameter (weight) quantization schema.
+                - Available options: 'asymmetric', 'symmetric', 'unsignedsymmetric'.
+                - Default: 'symmetric'.
+
+            act_quant_schema (str): Activation quantization schema.
+                - Available options: 'asymmetric', 'symmetric', 'unsignedsymmetric'.
+                - Default: 'asymmetric'.
+
+            use_cle_algorithm (bool): Whether to enable the Cross-Layer Equalization (CLE) algorithm.
+                - Default: False.
         """
 
         if bitwidth not in ['w4a8', 'w4a16', 'w8a8', 'w8a16', 'w16a16']:
             raise ValueError('bitwidth must be one of w4a8, w4a16, w8a8, w8a16, w16a16')
 
-        for name, schema in (('param_quant_schema', param_quant_schema),
-                             ('act_quant_schema', act_quant_schema)):
+        for name, schema in (('param_quant_schema', param_quant_schema), ('act_quant_schema', act_quant_schema)):
             if schema not in ('asymmetric', 'symmetric', 'unsignedsymmetric'):
                 raise ValueError(
                     f"{name} must be one of asymmetric, symmetric, unsignedsymmetric")
 
         self.quant_scheme = AimetQuantSchemeConfig.resolve_quant_scheme(quant_method)
 
-        self.weights_bitwidth, self.act_bitwidth = parse_bitwidth(bitwidth)
+        is_float_bitwidth, self.weights_bitwidth, self.act_bitwidth = parse_bitwidth(bitwidth)
 
         self.param_quant_schema = param_quant_schema
         self.act_quant_schema = act_quant_schema
@@ -375,60 +367,66 @@ class AimetOnnxQuantizer:
         # Sequential MSE 由 quant_method='sequential_mse'/'sequential-mse' 触发
         self.use_seq_mse = self.quant_scheme == "sequential_mse"
 
-    def set_do_accuracy_analysis(self, accuracy_analysis_picture_list:list[str]|None=None):
+    def set_do_accuracy_analysis(self, accuracy_analysis_picture_list:list[str]):
         """
-        开启精度分析：convert() 末尾生成 FP32 vs QDQ 的逐层报告。
-
         Args:
-            accuracy_analysis_picture_list: 图片路径列表；None 关闭精度分析 list[str]|None
+            accuracy_analysis_picture_list (list[str], optional): A list of image paths required for model accuracy analysis. 
+                - Each element in the list should be a path to an image or npy. 
+                - For models with a single input, provide a single image path. 
+                - For models with multiple inputs, provide multiple image paths. Example: ['/home/xxx/1.jpg', '/home/xxx/2.jpg']
         """
 
-        if accuracy_analysis_picture_list is not None:
-            self.accuracy_analysis_picture_list = accuracy_analysis_picture_list
-            from onnx_accuracy_debugger import ONNXAccuracyDebugger
+        from onnx_accuracy_debugger import ONNXAccuracyDebugger
+        self.accuracy_analyzer = ONNXAccuracyDebugger(
+            str(self.tmp_work_dir),
+            str(self.modified_model_path),
+            str(self.quantized_model_path),
+            accuracy_analysis_picture_list,
+        )
 
-            self.accuracy_analyzer = ONNXAccuracyDebugger(
-                str(self.tmp_work_dir),
-                str(self.modified_model_path),
-                str(self.quantized_model_path),
-                accuracy_analysis_picture_list,
-            )
+        print(f"[AIMET] Accuracy analysis data list set as: {accuracy_analysis_picture_list}")
 
-        else:
-            self.accuracy_analysis_picture_list = None
-            self.accuracy_analyzer = None
-
-        print(f"[AIMET] accuracy analysis pictures: {self.accuracy_analysis_picture_list}")
-
-    def use_custom_calibration_data(self, custom_calibration_data_path:str|None=None, dataset_tensor_order:str="nhwc"):
+    def use_custom_calibration_data(self, custom_calibration_data_path:str):
         """
-        改用自定义张量校准数据（.raw / .npy，非图片），与 OnnxToQNN 行为一致。
-
         Args:
-            custom_calibration_data_path: 校准数据 txt（每行一个样本，多输入文件路径
-                空格分隔；相对路径基于 txt 目录）。每个文件为模型单个输入的张量：
-                .raw —— float32 裸二进制（无 shape 头，按模型输入 shape 解释）；
-                .npy —— numpy 数组文件（自带 shape）。数据需按模型输入 shape 预处理。
-                None 恢复为图片数据集（dataset_path） str|None
-            dataset_tensor_order: 自定义数据的张量布局 'nhwc'/'nchw'，默认 'nhwc' str
+            custom_calibration_data_path (str | None): Path to a text file containing the custom calibration dataset.
+                - Each line in the text file should represent a path to a .npy file.
+                - If the model has multiple inputs, the paths should be separated by spaces.
+
+                - The calibration data must be preprocessed to match the model's input dimensions, format, and data type.
+                - The data must be saved in .npy format using np.save().
+
+                - Example: If the model input is float32 data with shape [1, 3, 224, 224],
+                the images must be preprocessed to match this shape and data type before being saved to .npy format.
+                ```
+                resized_image = cv2.resize(image, (224, 224))
+                transposed_image = np.transpose(resized_image, (2, 0, 1))
+                batched_image = np.expand_dims(transposed_image, axis=0)
+                np.save('image.npy', np.float32(batched_image))
+                ```
         """
 
-        if custom_calibration_data_path is None:
-            self.custom_calibration_data_path = None
+        self.custom_calibration_data_path = Path(custom_calibration_data_path).resolve()
 
-        else:
-            self.custom_calibration_data_path = Path(custom_calibration_data_path).resolve()
-
-        self.custom_data_tensor_order = dataset_tensor_order
-
-    def do_hybrid_quantization(self, custom_hybrid:list[list[str]], bitwidth:str="w8a16", float_bitwidth:int|None=None):
+    def do_hybrid_quantization(self, custom_hybrid:list[list[str]], bitwidth:str="w8a16"):
         """
-        注册子图混合量化：[输入张量, 输出张量] 之间的节点用指定精度，其余按全局。
-
         Args:
-            custom_hybrid: 子图列表，每项为 [in_tensor, out_tensor]（张量名或节点名） list[list[str]]
-            bitwidth: 子图内位宽 'w<W>a<A>'，如 'w8a16' str
-            float_bitwidth: 设 16/32 时子图保持 FP16/FP32（忽略 bitwidth）；None 按 bitwidth 量化 int|None
+            custom_hybrid (list[list[str]], optional): A list of onnx node's input and output pair specifying the custom hybrid quantization settings.
+                - Each inner list contains two strings representing the input name and output name of a subgraph in the ONNX model.
+                - All nodes between the specified input and output will be quantized using the bit-width specified by `bitwidth`,
+                - while nodes outside these subgraphs will follow the original quantization settings.
+                - To apply hybrid quantization to multiple subgraphs, provide multiple pairs in the list,
+                e.g., [[input_name1, output_name1], [input_name2, output_name2]].
+                - Defaults to None.
+
+            bitwidth (str, optional): The quantization bit-width configuration applied to the subgraphs specified by `custom_hybrid`.
+                - "w8a16": 8-bit weight and 16-bit activation quantization.
+                - "w16a16": 16-bit weight and 16-bit activation quantization.
+                - "f16": FP16 (16-bit floating point) quantization.
+                - "f32": FP32 (32-bit floating point), i.e., no quantization.
+                - When `custom_hybrid` is provided, nodes within the specified subgraphs are quantized according to this setting,
+                  while nodes outside these subgraphs retain the original quantization settings.
+                - Defaults to "w8a16".
         """
 
         if not isinstance(custom_hybrid, list) or not custom_hybrid:
@@ -436,15 +434,14 @@ class AimetOnnxQuantizer:
 
         self.hybrid_subgraphs = custom_hybrid
 
-        weights_bitwidth, act_bitwidth = parse_bitwidth(bitwidth)
+        is_float_bitwidth, weights_bitwidth, act_bitwidth = parse_bitwidth(bitwidth)
 
         self.hybrid_weights_bitwidth = weights_bitwidth
         self.hybrid_act_bitwidth = act_bitwidth
 
-        self.hybrid_float_bitwidth = float_bitwidth
-
-        if float_bitwidth:
-            mode = f'float{float_bitwidth}'
+        if is_float_bitwidth:
+            self.hybrid_float_bitwidth = weights_bitwidth
+            mode = f'float{self.hybrid_float_bitwidth}'
 
         else:
             mode = f'w{weights_bitwidth}a{act_bitwidth}'
@@ -472,24 +469,25 @@ class AimetOnnxQuantizer:
             enc_path: encodings JSON 路径，不导出时为 None str|None
         """
 
+        self.tmp_work_dir.mkdir(parents=True, exist_ok=True)
+
         # 1. load model # 2. get model info # 3. normalize_model
-        model, calibration_mean, calibration_std, input_names, input_shapes = self.modify_onnx_model(mean_rgb, std_rgb, normalize_model)
+        model, calibration_mean, calibration_std = self.modify_onnx_model(mean_rgb, std_rgb, normalize_model)
         
-        # 4. prepare calibration dataset（自定义 .raw/.npy 张量，或图片数据集）
+        # 4. prepare calibration dataset
         if self.custom_calibration_data_path is not None:
-            calib_iterator = custom_dataset_to_iterator(
-                str(self.custom_calibration_data_path), input_names, input_shapes,
-                dataset_tensor_order=self.custom_data_tensor_order)
+            calibration_datasets = str(self.custom_calibration_data_path)
 
         elif self.dataset_path is not None:
-            calib_iterator = image_calibration_inputs(
-                str(self.dataset_path), input_names, input_shapes,
-                mean_rgb=calibration_mean, std_rgb=calibration_std)
+            calibration_datasets = str(self.dataset_path)
 
         else:
             raise ValueError(
                 "No calibration data provided: set dataset_path or call "
                 "use_custom_calibration_data(...) before convert().")
+
+        dataset_preparator = DatasetPreparator(calibration_datasets, self.model_info, image_tensor_order="nchw")
+        calib_iterator = dataset_preparator.datasets_to_iterator(calibration_mean, calibration_std)
 
         # 5. AIMET 2.x 量化（使用 normalize_model 处理后的模型）
         self.quantize(model=model, calibration_data=calib_iterator)
@@ -515,12 +513,10 @@ class AimetOnnxQuantizer:
             self.file_or_dir_to_clean.append(enc_path)
 
         # 7) 可选精度分析：FP32 golden vs QDQ 的逐层报告
-        #    normalize_model=True 时量化图内部烘焙了归一化，quant 侧喂原图；
-        #    golden 原模型靠外部预处理喂 (x - mean) / std，两侧激活才同域。
         if self.accuracy_analyzer is not None:
             try:
                 self.accuracy_analyzer.accuracy_analysis(
-                    golden_mean=mean_rgb, golden_std=std_rgb,
+                    golden_mean=calibration_mean, golden_std=calibration_std, # golden 模型是插入了归一化节点的
                     quant_mean=calibration_mean, quant_std=calibration_std,
                 )
             except Exception as exc:
@@ -530,7 +526,7 @@ class AimetOnnxQuantizer:
 
     def clean(self):
         """
-        清理 file_or_dir_to_clean 中登记的临时文件/目录（含 work_dir）。不删正式产物。
+        Clean up the temporary files/directories generated by this conversion.
         """
 
         clean_files_or_dirs(self.file_or_dir_to_clean)
@@ -539,7 +535,7 @@ class AimetOnnxQuantizer:
             self.accuracy_analyzer.clean()
 
 
-    def modify_onnx_model(self, mean_rgb:list[list[int|float,]], std_rgb:list[list[int|float,]], normalize_model:bool) -> tuple[onnx.ModelProto, list, list, list, list]:
+    def modify_onnx_model(self, mean_rgb:list[list[int|float,]], std_rgb:list[list[int|float,]], normalize_model:bool) -> tuple[onnx.ModelProto, list, list]:
         model = onnx.load_model(str(self.model_path))
         original_info = summarize_model(model, self.model_path.stem)
 
@@ -551,7 +547,6 @@ class AimetOnnxQuantizer:
 
 
         self.model_info = get_onnx_model_info(model)
-        input_names = [i['name'] for i in self.model_info['inputs']]
         input_shapes = [tuple(d for d in i['shape']) for i in self.model_info['inputs']]
         print(f"Model info: {self.model_info}")
 
@@ -584,7 +579,7 @@ class AimetOnnxQuantizer:
         self.file_or_dir_to_clean.append(self.modified_model_path)
         print(f"[AIMET] Simplified model saved: {str(self.modified_model_path)}")
 
-        return model, calibration_mean, calibration_std, input_names, input_shapes
+        return model, calibration_mean, calibration_std
 
     def _build_quantsim_config(self, out_path:str|Path) -> str:
         """
@@ -983,116 +978,6 @@ class AimetOnnxQuantizer:
 
 
 
-def image_calibration_inputs(dataset_path:str, input_names:list[str], input_shapes:list[tuple[int]], mean_rgb:list[list[int]], std_rgb:list[list[int]]) -> Iterator[dict[str, np.ndarray]]:
-    """
-    从图片列表 txt 生成校准输入迭代器（每样本 {输入名: np.ndarray}）。
-
-    数据集格式与 onnx_to_qnn / onnx_to_rknn 一致：每行一个样本，多输入时各图片
-    路径空格分隔，相对路径基于 txt 所在目录。
-    图片预处理：letterbox 等比缩放居中填充 + BGR->RGB + NCHW + float32，
-    再按 (x - mean) / std 归一化。
-
-    Args:
-        dataset_path: 图片路径 txt 文件 str
-        input_names: 模型输入张量名列表，长度与每行图片数一致 list[str]
-        input_shapes: 每个输入的 4 维形状 (1, C, H, W)（取后两维为 HxW） list[tuple[int]]
-        mean_rgb: 每个输入一组的 RGB 归一化均值，长度与 input_names 一致 list[list[int]]
-        std_rgb: 每个输入一组的 RGB 归一化标准差，长度与 input_names 一致 list[list[int]]
-
-    Yields:
-        每样本 {输入名: np.ndarray}（NCHW, float32）；某张图片读取失败时跳过该样本
-    """
-
-    # 复用 utils.read_dataset_txt_to_list：逐行读取，按空格拆分，相对路径基于 txt
-    # 所在目录解析为完整路径，返回 list[list[str]]（每行一个样本、每元素一张图片绝对路径）
-    lines = read_dataset_txt_to_list(dataset_path)
-
-    # 每输入一组 mean/std
-    means = list(mean_rgb)
-    stds = list(std_rgb)
-
-    for img_paths in lines:
-        sample = {}
-        for idx, (name, shape) in enumerate(zip(input_names, input_shapes)):
-            h, w = shape[-2:]  # (1, C, H, W)
-
-            img = cv2.imread(img_paths[idx])
-
-            if img is None:
-                print(f"[image_calibration_inputs] Warning: could not read {img_paths[idx]}")
-                sample = {}
-                break
-
-            arr = letterbox_image(img, (w, h), output_format='nchw', output_dtype='float32')
-
-            mean_a = np.array(means[idx], np.float32)
-            std_a = np.array(stds[idx], np.float32)
-            arr = (arr - mean_a.reshape(1, -1, 1, 1)) / std_a.reshape(1, -1, 1, 1)
-
-            sample[name] = np.ascontiguousarray(arr, dtype=np.float32)
-        if sample:
-            yield sample
 
 
-def custom_dataset_to_iterator(dataset_path:str, input_names:list[str], input_shapes:list[tuple[int]], dataset_tensor_order:str="nhwc") -> Iterator[dict[str, np.ndarray]]:
-    """
-    从自定义张量数据集 txt 生成校准输入迭代器（支持 .raw / .npy）。
-
-    数据集格式与 image_calibration_inputs 一致：每行一个样本，多输入时各文件路径
-    空格分隔，相对路径基于 txt 目录。每个文件为模型单个输入的张量：
-        .raw —— 裸 float32 二进制（无 shape 头），按模型输入 shape 重新解释；
-        .npy —— numpy 数组文件（自带 shape）。
-    张量布局由 dataset_tensor_order 指定，统一转成模型 NCHW 布局输出。
-
-    Args:
-        dataset_path: 张量路径 txt 文件 str
-        input_names: 模型输入张量名列表 list[str]
-        input_shapes: 每个输入的 4 维形状 (1, C, H, W) list[tuple[int]]
-        dataset_tensor_order: 自定义数据的张量布局 'nhwc'/'nchw'，默认 'nhwc' str
-
-    Yields:
-        每样本 {输入名: np.ndarray}（NCHW, float32）；文件读取失败时跳过该样本
-    """
-
-    lines = read_dataset_txt_to_list(dataset_path)
-    to_nchw = dataset_tensor_order == 'nhwc'
-
-    for file_paths in lines:
-        sample = {}
-        for idx, (name, shape) in enumerate(zip(input_names, input_shapes)):
-            path = Path(file_paths[idx])
-            try:
-                if path.suffix.lower() == '.npy':
-                    arr = np.load(str(path)) # numpy 数组文件：直接加载（自带 shape）
-
-                else:
-                    # 默认按 .raw 裸 float32 二进制处理：按布局 reshape
-                    #   nhwc -> [N,H,W,C]；nchw -> [N,C,H,W]
-                    if len(shape) == 4:
-                        nhwc_shape = [shape[0], shape[2], shape[3], shape[1]]
-
-                    else:
-                        nhwc_shape = shape
-
-                    arr = np.fromfile(str(path), dtype=np.float32)
-
-                    if to_nchw:
-                        arr = arr.reshape(nhwc_shape)
-
-                    else:
-                        arr = arr.reshape(shape)
-
-            except Exception as e:
-                print(f"[custom_dataset_to_iterator] Warning: could not load {path}: {e}")
-                sample = {}
-                break
-
-            # 自定义布局 -> 模型 NCHW
-            if to_nchw and arr.ndim == 4:
-                arr = np.transpose(arr, (0, 3, 1, 2))
-
-            sample[name] = np.ascontiguousarray(arr, dtype=np.float32)
-
-        if sample:
-            yield sample
 

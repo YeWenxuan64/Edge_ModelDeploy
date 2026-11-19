@@ -148,18 +148,25 @@ def sanitize_name(name:str, replace_chars:str=r'()[]{}-\/:*?"<>|,') -> str:
     name = re.sub(r'_+', '_', name).strip('_')
     return name
 
-def parse_bitwidth(bitwidth:str) -> tuple[int, int]:
+def parse_bitwidth(bitwidth:str) -> tuple[bool, int, int]:
     """
     Args:
-        bitwidth (str): Bitwidth config in the format 'w<W>a<A>'.
+        bitwidth (str): Bitwidth config in the format "w<b>a<b>" or "f<b>".
 
     Returns:
-        tuple[int, int]: (weights_bitwidth, act_bitwidth).
+        tuple[bool, int, int]: (is_float_bitwidth, weights_bitwidth, act_bitwidth).
     """
-    bw_match = re.match(r'w(\d+)a(\d+)', bitwidth)
-    weights_bitwidth = int(bw_match.group(1))  # 提取w后面的完整数字
-    act_bitwidth = int(bw_match.group(2))
-    return weights_bitwidth, act_bitwidth
+
+    bw_match = re.fullmatch(r'w(\d+)a(\d+)', bitwidth)
+    if bw_match:
+        return False, int(bw_match.group(1)), int(bw_match.group(2))
+
+    f_match = re.fullmatch(r'f(\d+)', bitwidth)
+    if f_match:
+        n = int(f_match.group(1))
+        return True, n, n
+
+    raise ValueError(f"Invalid bitwidth format: {bitwidth!r}")
 
 def letterbox_image(img:np.ndarray, target_shape:tuple[int, int], output_format:str='hwc', output_dtype:str='float32', border_value:tuple[int, int, int]|None=None) -> np.ndarray:
     """
@@ -817,7 +824,7 @@ def find_hybrid_subgraph_nodes(model:onnx.ModelProto, custom_hybrid:list[list[st
     return sorted(middle)
 
 
-def get_onnx_model_info(onnx_model_or_path:onnx.ModelProto|str) -> dict|None:
+def get_onnx_model_info(onnx_model_or_path:onnx.ModelProto|str) -> dict[str, list[dict[str, list[int|str]]]]|None:
     """
     获取ONNX模型的输入输出信息
     
@@ -968,6 +975,7 @@ class NumpySaver:
                     np.save(output_path, data)
 
                 elif output_format == '.raw':
+                    data = data.astype(np.float32)
                     data.tofile(output_path)
 
                 elif output_format == "image":

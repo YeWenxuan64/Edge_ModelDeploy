@@ -2,6 +2,7 @@ import os
 import sys
 import copy
 from pathlib import Path
+from typing import Iterator
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
@@ -238,13 +239,9 @@ class ProcessDatasetByModel:
     # print(npy.shape, npy)
 
 
-# ============================================================================
-# yolo_cropped_dataset_gen.py 内容已合并到此文件
-# ============================================================================
 
 import shutil
 from copy import deepcopy
-
 
 
 def preprocess_image(image:np.ndarray, input_size:tuple[int, int], mean_rgb:list[int]=[0, 0, 0], std_rgb:list[int]=[1, 1, 1]) -> tuple[np.ndarray, float, int, int]:
@@ -661,3 +658,136 @@ if __name__ == "__main__":
     print(f"裁剪后的图片路径列表已保存到: {cropped_list_path}")
 
     #dataset_generator.clean()
+
+
+
+
+
+class DatasetPreparator:
+    def __init__(self, dataset_path_or_lists:str|list[list[str]], onnx_model_info:dict[str, list[dict]], image_tensor_order:str="nchw"):
+        """
+        Args:
+            dataset_path_or_lists (str|list[list[str]]): Index .txt file or list of the dataset
+            onnx_model_info (dict[str, list[dict]]): ONNX model info
+            image_tensor_order (str, optional): Image tensor's order. "nchw" / "nhwc".
+        """
+
+        if isinstance(dataset_path_or_lists, list):
+            self.dataset_lines = dataset_path_or_lists
+        else:
+            self.dataset_lines = read_dataset_txt_to_list(dataset_path_or_lists)
+
+        self.onnx_model_info = onnx_model_info
+        self.image_tensor_order = image_tensor_order
+
+    def datasets_to_iterator(self, means:list[list[int]], stds:list[list[int]], with_file_path:bool=False) -> Iterator[dict[str, np.ndarray]]:
+        input_info = self.onnx_model_info['inputs']
+        input_names = [inputs['name'] for inputs in input_info]
+        input_shapes = [tuple(d for d in inputs['shape']) for inputs in input_info]
+
+        for file_paths in self.dataset_lines:
+            sample = {}
+
+            for idx, (name, shape) in enumerate(zip(input_names, input_shapes)):
+                one_file_path = Path(file_paths[idx])
+                mean_value, std_value = means[idx], stds[idx]
+                mean = np.asarray(mean_value, dtype=np.float32).ravel()
+                std = np.asarray(std_value, dtype=np.float32).ravel()
+
+                # 读取文件或图片
+                is_image = False
+                if one_file_path.suffix.lower() == '.npy':
+                    try:
+                        array = np.load(one_file_path) # numpy 数组文件：直接加载（自带 shape）
+
+                    except Exception as e:
+                        print(f"[datasets_to_tensor] Warning: could not load {one_file_path}: {e}")
+                        sample = {}
+                        break
+
+                else:
+                    img:np.ndarray = cv2.imread(one_file_path) # (h, w, c) uint8
+
+                    if img is None:
+                        print(f"[datasets_to_tensor] Warning: could not read {one_file_path}")
+                        sample = {}
+                        break
+
+                    h, w = shape[-2:]  # (1, C, H, W)
+                    if not isinstance(h, int) or not isinstance(w, int):
+                        h, w = img.shape[:2]
+
+                    array = letterbox_image(img, (w, h), output_format='nchw', output_dtype='float32')
+                    is_image = True
+
+                # 归一化
+                if not (np.all(mean == 0) and np.all(std == 1)):
+                    if array.ndim == 4:
+                        size = array.shape[1]
+                        broadcast = (1, size, 1, 1)
+
+                    else:
+                        size = array.shape[-1]
+                        broadcast = (1,) * (array.ndim - 1) + (size,)
+
+                    mean = np.resize(mean, size).reshape(broadcast)
+                    std = np.resize(std, size).reshape(broadcast)
+                    array = (array - mean) / std
+
+                # array shape: (n, c, h, w)
+                if is_image and self.image_tensor_order == 'nhwc':
+                    array = np.transpose(array, (0, 2, 3, 1)) # nchw -> nhwc
+
+                sample[name] = np.ascontiguousarray(array, dtype=np.float32)
+                if with_file_path:
+                    sample['file_path'] = str(one_file_path)
+
+            if sample:
+                yield sample
+
+
+    def save_datasets(self, folder_path:str, index_txt_path:str, means:list[list[int]], stds:list[list[int]], data_format:str=".npy"):
+        dataset_dicts = list(self.datasets_to_iterator(means, stds, with_file_path=True))
+        input_names = [inputs['name'] for inputs in self.onnx_model_info['inputs']]
+        input_nums = len(input_names)
+
+        folder = Path(folder_path)
+        folder.mkdir(parents=True, exist_ok=True) # 创建输出目录
+
+        calibration_file_pairs = []
+        save_buffer:list[tuple[np.ndarray, str]] = []
+
+        for i in range(0, len(dataset_dicts), input_nums):
+            chunk = dataset_dicts[i:i + input_nums]
+            one_line_calibration_data_list = []
+
+            for j, input_name in enumerate(input_names):
+                for dicts in chunk:
+                    if input_name in dicts:
+                        image_tensor = dicts[input_name] # np.ndarray (n, c, h, w)
+                        original_file_path = Path(dicts["file_path"])
+
+                        output_path = str(folder / f"{original_file_path.stem}_in{j}{data_format}")
+                        one_line_calibration_data_list.append(output_path)
+
+                        save_buffer.append((image_tensor, output_path))
+                        if len(save_buffer) >= 16:
+                            NumpySaver.save_numpy_array(save_buffer, data_format)
+                            save_buffer.clear()
+
+                        break
+
+            calibration_file_pairs.append(one_line_calibration_data_list)
+
+        # 等待所有文件保存任务完成
+        NumpySaver.save_numpy_array(save_buffer, data_format)
+        NumpySaver.flush_writes_and_close()
+        save_buffer.clear()
+
+ 
+        # 创建当前输入的校准数据索引文件
+        with open(index_txt_path, 'w') as f:
+            for row in calibration_file_pairs:
+                formatted_row = ' '.join(row)
+                f.write(formatted_row + '\n')
+

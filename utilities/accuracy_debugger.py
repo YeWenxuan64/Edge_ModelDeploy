@@ -44,10 +44,6 @@ class RknnAccuracyDebugger:
         self.tmp_model_path = Path(tmp_model_path).resolve()
 
         self.snapshot_dir = self.tmp_work_dir / 'snapshot'
-        # error_analysis.txt 的层名来自这张图而不是入参 ONNX 副本：fuse 阶段会把
-        # GlobalAveragePool 之类算子改写成 <节点名>_2convN 等合成层，只有末级沿用
-        # 原来的 <...>_output_0 张量名。是否可用要到 convert() 后才能判定（本类在
-        # set_do_accuracy_analysis() 里就构造好了），所以这里只记路径。
         self.fused_model_path = self.tmp_work_dir / 'check3_fuse_ops.onnx'
 
         self.file_or_dir_to_clean:list[str] = []
@@ -177,12 +173,12 @@ class QnnAccuracyDebugger:
     # WoA 上推理侧（net-run / ctx-gen）用的 SDK 子目录；转换侧仍是 x86 工具
     WIN_ARM64_ARCH = 'aarch64-windows-msvc'
 
-    def __init__(self, tmp_dir:str, onnx_path:str=None, debugger_picture_list:list=None):
+    def __init__(self, tmp_dir:str, onnx_path:str, debugger_picture_list:list):
         self.tmp_dir = Path(tmp_dir).resolve()
         self.tmp_dir.mkdir(parents=True, exist_ok=True)
         self.working_dir = self.tmp_dir / 'qnn_accuracy_analysis'
         self.onnx_path = Path(onnx_path).resolve()
-        self.debugger_picture_list = [Path(p).resolve() for p in (debugger_picture_list or []) if Path(p).exists()]
+        self.debugger_picture_list = [Path(p).resolve() for p in debugger_picture_list if Path(p).exists()]
         self.accuracy_csv_path = self.working_dir / 'qnn_accuracy_analysis_layers.csv'
         
         if sys.platform.startswith('win'):
@@ -220,7 +216,7 @@ class QnnAccuracyDebugger:
         analysis_input_dir = self.working_dir / 'analysis_inputs'
         analysis_input_dir.mkdir(exist_ok=True)
 
-        input_infos = self.onnx_info.get('inputs') or [{'name': 'input0', 'shape': [1, 3, 320, 320]}]
+        input_infos = self.onnx_info.get('inputs')
         input_tensor_path_list: list[str] = []
 
         for i, input_info in enumerate(input_infos):

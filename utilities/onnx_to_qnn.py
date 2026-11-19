@@ -7,10 +7,8 @@ import platform
 import shutil
 import subprocess
 from pathlib import Path
-from itertools import zip_longest
 
 import numpy as np
-import cv2
 import onnx
 
 
@@ -18,11 +16,10 @@ import onnx
 current_dir = Path(__file__).parent.resolve()
 sys.path.append(str(current_dir))
 
-from utils import temporary_chdir, NumpySaver
-from utils import letterbox_image, clean_files_or_dirs, read_dataset_txt_to_list, run_command
+from utils import temporary_chdir, clean_files_or_dirs, run_command
 from utils import sanitize_name, parse_bitwidth, find_hybrid_subgraph_nodes
 from utils import get_onnx_model_info, normalize_onnx_model, reorder_onnx_nodes_by_input, reorder_onnx_nodes_by_output
-
+from dataset_preprocess import DatasetPreparator
 
 
 
@@ -214,8 +211,7 @@ class QnnHybridQuantGen:
         'SpaceToDepth', 'TopK', 'Shape', 'Split', 'ScatterND', 'ScatterElements',
     }
 
-    def __init__(self, custom_hybrid:list[list[str]], bitwidth:str='w8a16',
-                 float_bitwidth:int|None=None, act_quant_schema:str|None=None,
+    def __init__(self, custom_hybrid:list[list[str]], bitwidth:str='w8a16', act_quant_schema:str|None=None,
                  converter:'OnnxToQNN|None'=None):
         """
         只保存用户输入（层范围 + 精度）；scale/offset/bias 全部由 qairt-quantizer 算。
@@ -233,28 +229,14 @@ class QnnHybridQuantGen:
             converter: 所属 OnnxToQNN 实例。w16a16 需要用它的 converter/quantizer 设置与
                 工作目录跑一次 16/16 校准；为 None 时 w16a16 不可用。
         """
-        if float_bitwidth is not None:
-            if float_bitwidth not in (16, 32):
-                raise ValueError('float_bitwidth must be 16 or 32')
+
+        is_float_bitwidth, weights_bitwidth, act_bitwidth = parse_bitwidth(bitwidth)
+
+        if is_float_bitwidth:
             dtype = 'float'
-            act_bitwidth = float_bitwidth
-            weights_bitwidth = float_bitwidth
             act_quant_schema = None
         else:
             dtype = 'int'
-            # bitwidth 字符串 'w<W>a<A>' 在内部解析（复用 utils.parse_bitwidth）。
-            try:
-                weights_bitwidth, act_bitwidth = parse_bitwidth(bitwidth)
-            except AttributeError:
-                raise ValueError(
-                    f"bitwidth must be in 'w<W>a<A>' format like 'w8a16', got {bitwidth!r}") from None
-            if act_bitwidth not in (8, 16):
-                raise ValueError('act_bitwidth must be 8 or 16')
-            # HTP op 定义里不存在「16bit 权重 + 8bit 激活」的组合（16bit 权重必须配 16bit 激活）
-            if weights_bitwidth == 16 and act_bitwidth != 16:
-                raise ValueError(
-                    f"unsupported bitwidth {bitwidth!r}: 16-bit weights require 16-bit "
-                    "activations (use 'w16a16'); HTP has no w16a8 kernel")
 
         if not isinstance(custom_hybrid, list) or not custom_hybrid:
             raise ValueError('custom_hybrid must be a non-empty list of [input_tensor, output_tensor] pairs')
@@ -501,7 +483,7 @@ class QnnHybridQuantGen:
         stem = Path(tmp_onnx_path).stem
         clean_float_dlc = self.converter.convert_onnx_model(
             onnx_model_info, set_input_order,
-            quantization_overrides_path=None,
+            quant_overrides_path=None,
             output_dlc_name=f"{stem}_hybrid_float",
         )
         if clean_float_dlc is None:
@@ -837,7 +819,7 @@ class OnnxToQNN:
         self.qnn_model_path = Path(qnn_model_path).resolve()
 
         self.dataset_path = dataset_path
-        if dataset_path:
+        if self.dataset_path is not None:
             self.dataset_path = Path(dataset_path).resolve()
 
         self.target_platform = target_platform
@@ -851,29 +833,19 @@ class OnnxToQNN:
         if target_platform not in self.architecture_dict.keys():
             raise ValueError(f"Invalid target platform: {target_platform}. Available options: {self.architecture_dict.keys()}")
 
-
         current_dir = Path(__file__).resolve().parent # 获取当前文件所在目录的绝对路径
+        sanitize_model_name = sanitize_name(self.model_path.stem)
         qairt_path = current_dir / 'qairt'
+        self.tmp_work_dir = current_dir / f"tmp/{sanitize_model_name}_to_qnn"
+        self.tmp_onnx_path = self.tmp_work_dir / f"{sanitize_model_name}.onnx"
 
         # 版本号间隔较大，依赖目录名排序即可：字典序最大的即最新版本
-        version_dir = max(
+        self.qnn_sdk_dir = max(
             (d for d in qairt_path.iterdir() if d.is_dir()),
             key=lambda d: d.name,
         )
-        print(f"[OnnxToQNN] Selected latest QAIRT SDK version dir: {version_dir}")
-        self.qnn_sdk_dir = version_dir
         QAIRTScript.set_sdk_root(self.qnn_sdk_dir)
-
-        self.tmp_dir = current_dir / 'tmp' # 构建tmp根目录的绝对路径
-
-        # 与 onnx_to_rknn.py 一致：每个模型一个独立工作子目录，避免多模型
-        # 转换时中间产物（dlc/calibration/output 等）在同一目录下互相污染。
-        sanitize_model_name = sanitize_name(self.model_path.stem)
-        self.tmp_work_dir = self.tmp_dir / f"{sanitize_model_name}_to_qnn"
-        self.tmp_work_dir.mkdir(parents=True, exist_ok=True)
-
-        tmp_onnx_path = self.tmp_work_dir / sanitize_model_name
-        self.tmp_onnx_path = tmp_onnx_path.with_suffix('.onnx')
+        print(f"[OnnxToQNN] Selected latest QAIRT SDK version dir: {self.qnn_sdk_dir}")
 
         self.quantize_args:dict[str, str|int|bool|None] = {
             'param_quant_method': 'min-max',
@@ -886,11 +858,11 @@ class OnnxToQNN:
         }
 
         self.custom_calibration_data_path = None
-
-        self.file_or_dir_to_clean = []
         self.accuracy_analyzer = None
         self.hybrid_quantizer = None
         self.aimet_connector = None
+        # self.onnx_model_info:dict[str, list[dict[str, list[int|str]]]]|None = None
+        self.file_or_dir_to_clean = []
 
     def set_quantization_method(self, param_quant_method:str='min-max', act_quant_method:str='min-max', bitwidth:str='w8a8',
                                 bias_bitwidth:int|None=None, param_quant_schema:str|None=None, act_quant_schema:str|None=None,
@@ -955,7 +927,7 @@ class OnnxToQNN:
 
         print(f"[OnnxToQNN] Quantization method set to: quant_method: {self.quantize_args}")
 
-    def use_custom_calibration_data(self, custom_calibration_data_path:str|None=None):
+    def use_custom_calibration_data(self, custom_calibration_data_path:str):
         """
         Args:
             custom_calibration_data_path (str | None): Path to a text file containing the custom calibration dataset.
@@ -975,112 +947,85 @@ class OnnxToQNN:
                 ```
         """
 
-        if custom_calibration_data_path is None:
-            self.custom_calibration_data_path = None
-        else:
-            self.custom_calibration_data_path = Path(custom_calibration_data_path).resolve()
-
+        self.custom_calibration_data_path = Path(custom_calibration_data_path).resolve()
         print(f"[OnnxToQNN] Custom calibration dataset path set to: {self.custom_calibration_data_path}")
 
-    def do_hybrid_quantization(self, custom_hybrid:list[list[str, str]], bitwidth:str='w8a16',
-                               float_bitwidth:int|None=None,
-                               act_quant_schema:str|None=None):
+    def do_hybrid_quantization(self, custom_hybrid:list[list[str, str]], bitwidth:str='w8a16', act_quant_schema:str|None=None):
         """
-        设置混合量化(与 onnx_to_rknn.py 的 do_hybrid_quantization 一致)：
-        通过子图的输入张量与输出张量指定区域，自动识别两者之间的所有节点，
-        对这些节点使用指定精度，子图之外的节点仍按 set_quantization_method
-        的全局设置(默认 w8a8)量化为 INT8。
-
-        两种模式(二选一)：
-        1. 整数混合量化(默认)：bitwidth 指定区域精度。
-           例如全局 w8a8、区域 w8a16：bitwidth='w8a16'。
-           - 'w8a16'：只注入激活位宽，权重/bias 由 qairt-quantizer 校准补齐；
-           - 'w16a16'：内部先跑一遍全图 16/16 校准（带 A16W16 必须的
-             --restrict_quantization_steps "-0x8000 0x7F7F"），再注入目标 op 的激活与
-             完整 per-channel 权重编码（A16W16 要求权重对称）。需要 dsp_arch >= v73。
-        2. 浮点保留：float_bitwidth 指定区域保持浮点精度，16=FP16，32=FP32。
-
-        说明：生成的 overrides 使用 QAIRT 0.6.1 schema（activation_encodings /
-        param_encodings 为 tensor_name -> [encoding] 的 dict）。w8a16/浮点只注入激活，
-        其余张量（含权重 per-channel、bias、PReLU coeff）交给 qairt-quantizer 按注入的
-        激活精度校准补齐；w16a16 额外注入 16/16 校准得到的完整权重编码。
-
         Args:
-            custom_hybrid (list[list[str]]): 每个内层列表为 [输入张量名, 输出张量名]，
-                表示一个混合量化子图：输入张量与输出张量之间的所有节点被选中。
-                可传入多个子图，例如 [[in1, out1], [in2, out2]]。
-                张量名也可以是节点名(自动取该节点的输出张量作为边界)；[X, X] 表示只选该节点。
+            custom_hybrid (list[list[str]], optional): A list of onnx node's input and output pair specifying the custom hybrid quantization settings.
+                - Each inner list contains two strings representing the input name and output name of a subgraph in the ONNX model.
+                - All nodes between the specified input and output will be quantized using the bit-width specified by `bitwidth`,
+                - while nodes outside these subgraphs will follow the original quantization settings.
+                - To apply hybrid quantization to multiple subgraphs, provide multiple pairs in the list,
+                e.g., [[input_name1, output_name1], [input_name2, output_name2]].
+                - Defaults to None.
 
-            bitwidth (str): Quantization bitwidth configuration in format 'w<W>a<A>',
-                where W is weight bitwidth and A is activation bitwidth.
-                - Available options: 'w8a16'（推荐）/ 'w16a16'（需 v73 平台）/'w8a8'。
-                - Default: 'w8a16'。
+            bitwidth (str, optional): The quantization bit-width configuration applied to the subgraphs specified by `custom_hybrid`.
+                - "w8a16": 8-bit weight and 16-bit activation quantization.
+                - "w16a16": 16-bit weight and 16-bit activation quantization.
+                - "f16": FP16 (16-bit floating point) quantization.
+                - "f32": FP32 (32-bit floating point), i.e., no quantization.
+                - When `custom_hybrid` is provided, nodes within the specified subgraphs are quantized according to this setting,
+                  while nodes outside these subgraphs retain the original quantization settings.
+                - Defaults to "w8a16".
 
-            float_bitwidth (int | None): 若设置(16/32)，区域保持浮点(FP16/FP32)。
-            act_quant_schema (str | None): 注入激活的对称性，'asymmetric'/'symmetric'。
-                None(默认) 表示不写 is_symmetric。
+            act_quant_schema (str | None): The symmetry scheme to inject for activation quantization, either 'asymmetric' or 'symmetric'.
+                - If None (default), `is_symmetric` will not be written.
+                - Defaults to None.
         """
 
-        self.hybrid_quantizer = QnnHybridQuantGen(custom_hybrid, bitwidth, float_bitwidth,
-                                                  act_quant_schema, converter=self)
+        self.hybrid_quantizer = QnnHybridQuantGen(custom_hybrid, bitwidth, act_quant_schema, converter=self)
 
     def set_use_aimet(self, quant_method:str='tf_enhanced', bitwidth:str="w8a8", param_quant_schema:str='symmetric', act_quant_schema:str='asymmetric',
                       use_cle_algorithm:bool=False):
-        """启用 AIMET 2.x 量化路径（替代 QAIRT 自带的 qairt-quantizer 校准）。
-
-        启用后 convert() 流程变为：
-            ONNX（已烘焙归一化）-> AIMET PTQ 量化 -> QDQ ONNX + encodings
-            -> qairt-converter 直接转量化 DLC -> context binary
-
-        只创建并保存 QnnAimetConnector 连接器；AIMET 量化、QDQ 输入链重排、
-        DLC 转换、精度分析等具体流程封装在连接器内（参数说明见连接器）。
-
-        Args:
-            quant_method: AIMET 方案 'min_max'/'tf_enhanced'/'percentile'
-                （含别名 'min-max'/'minmax'/'tf'/'tf-enhanced'）。默认 'tf_enhanced'。
-            bitwidth: AIMET 全局位宽 'w<W>a<A>'，如 'w8a8'/'w8a16'。默认 'w8a8'。
-            param_quant_schema: 权重对称性 'asymmetric'/'symmetric'/'unsignedsymmetric'。
-                默认 'symmetric'。
-            act_quant_schema: 激活对称性 'asymmetric'/'symmetric'/'unsignedsymmetric'。
-                默认 'asymmetric'。
-            encoding_version: AIMET encodings 版本 '0.6.1'/'1.0.0'/'2.0.0'。默认 '2.0.0'。
-
-        说明：
-            - 混合精度不在此传入：先调用 do_hybrid_quantization() 指定子图与精度，
-              本方法在 convert 时自动读取。
-            - quantsim config 无需手动指定：按 self.target_platform 的 dsp_arch
-              自动选用对应 HTP config（'htp_v68'/'htp_v73'...），贴合目标硬件。
-            - set_quantization_method 中 param/act 校准方法会映射为 AIMET 方案，
-              但优先级低于这里显式传入的 quant_method。
         """
-        # 创建连接器：归一化量化方案别名（'min-max' -> 'min_max'、'tf' -> 'tf_enhanced' 等）
-        # 在 QnnAimetConnector.__init__ 内尽早校验并统一存储；混合精度由连接器在
-        # convert 时通过 current_hybrid_config() 实时读取（与 do_hybrid_quantization
-        # 的调用顺序无关，即使在其之前调用也能生效）。
-        # 根据目标平台 DSP 架构自动选用 AIMET HTP quantsim config（'htp_v68'/'htp_v73'...），
-        # 针对 HTP 后端做算子级量化约束优化（比默认 default_config 更贴合目标硬件）。
+        Args:
+            quant_method (str): AIMET quantization scheme.
+                - Available options: 'min_max', 'tf_enhanced', 'percentile'.
+                - Aliases are also accepted: 'min-max'/'minmax'/'tf'/'tf-enhanced'.
+                - Passing 'sequential_mse' (or 'sequential-mse') enables Sequential MSE,
+                  which searches for and freezes the optimal weight encoding layer by layer
+                  (default candidate count is 20; internally forces the 'min_max' scheme).
+
+            bitwidth (str): Quantization bitwidth configuration in format 'w<W>a<A>',
+                where W is weight bitwidth and A is activation bitwidth.
+                - Available options: 'w4a8', 'w4a16', 'w8a8', 'w8a16', 'w16a16'.
+                - Default: 'w8a8'.
+
+            param_quant_schema (str): Parameter (weight) quantization schema.
+                - Available options: 'asymmetric', 'symmetric', 'unsignedsymmetric'.
+                - Default: 'symmetric'.
+
+            act_quant_schema (str): Activation quantization schema.
+                - Available options: 'asymmetric', 'symmetric', 'unsignedsymmetric'.
+                - Default: 'asymmetric'.
+
+            use_cle_algorithm (bool): Whether to enable the Cross-Layer Equalization (CLE) algorithm.
+                - Default: False.
+        """
+
         dsp_arch = self.architecture_dict[self.target_platform]["dsp_arch"]
         config_file = f"htp_{dsp_arch}"
 
         self.aimet_connector = QnnAimetConnector(self, config_file)
         self.aimet_connector.get_quantization_method(quant_method, bitwidth, param_quant_schema, act_quant_schema, use_cle_algorithm)
 
-    def set_do_accuracy_analysis(self, accuracy_analysis_picture_list:list[str]|None=None):
+    def set_do_accuracy_analysis(self, accuracy_analysis_picture_list:list[str]):
         """
         Args:
             accuracy_analysis_picture_list (list[str], optional): A list of image paths required for model accuracy analysis. 
-                - Each element in the list should be a path to an image. 
+                - Each element in the list should be a path to an image or npy. 
                 - For models with a single input, provide a single image path. 
                 - For models with multiple inputs, provide multiple image paths. Example: ['/home/xxx/1.jpg', '/home/xxx/2.jpg']
-                - Defaults to None.
         """
         from accuracy_debugger import QnnAccuracyDebugger
         self.accuracy_analyzer = QnnAccuracyDebugger(self.tmp_work_dir, self.tmp_onnx_path, accuracy_analysis_picture_list)
 
-        print(f"[OnnxToQNN] Accuracy analysis data list set to: {accuracy_analysis_picture_list}")
+        print(f"[OnnxToQNN] Accuracy analysis data list set as: {accuracy_analysis_picture_list}")
 
 
-    def convert(self, mean_rgb:list[list[int|float,]]=[[0, 0, 0]], std_rgb:list[list[int|float,]]=[[1, 1, 1]], set_input_order:str='nhwc'):
+    def convert(self, mean_rgb:list[list[int|float,]]=[[0, 0, 0]], std_rgb:list[list[int|float,]]=[[1, 1, 1]], set_input_order:str='nhwc', normalize_model:bool=True):
         """
         Args:
             mean_rgb (list[list[int | float,]], optional): Mean values for RGB channels normalization.
@@ -1095,6 +1040,8 @@ class OnnxToQNN:
 
             set_input_order (str, optional): Input order for the converted model. 'nhwc' or 'nchw'.
                 - Defaults to 'nhwc'.
+
+            normalize_model (bool, optional): Whether bake normalization node into model.
         """
 
         # 1. 初始化 QAIRT 环境（source envsetup.sh），失败则终止转换
@@ -1104,10 +1051,10 @@ class OnnxToQNN:
             exit(1)
 
         # 2.
-        self.modify_onnx_model(mean_rgb, std_rgb)
+        self.tmp_work_dir.mkdir(exist_ok=True) # 确保模型工作目录存在
 
         # 3.
-        onnx_model_info = get_onnx_model_info(self.tmp_onnx_path)
+        onnx_model_info, calib_mean, calib_std = self.modify_onnx_model(mean_rgb, std_rgb, normalize_model)
         if onnx_model_info is None:
             exit(1)
 
@@ -1119,8 +1066,8 @@ class OnnxToQNN:
         print(f"[OnnxToQNN] Model info: {onnx_model_info}")
 
         # 4.2 校准数据：混合量化的 w16a16 需要先用它跑一遍目标精度校准，故提前到转换之前
-        if self.dataset_path is not None and self.custom_calibration_data_path is None:
-            calibration_data_index_path = self.generate_calibration_data(onnx_model_info, set_input_order)
+        if self.custom_calibration_data_path is None:
+            calibration_data_index_path = self.generate_calibration_data(onnx_model_info, calib_mean, calib_std, set_input_order)
         else:
             calibration_data_index_path = self.custom_calibration_data_path
 
@@ -1186,7 +1133,10 @@ class OnnxToQNN:
                 print("[OnnxToQNN] Accuracy analysis failed.")
 
     def clean(self):
-        """清理本次转换产生的临时文件/目录: file_or_dir_to_clean 中登记的项"""
+        """
+        Clean up the temporary files/directories generated by this conversion.
+        """
+
         clean_files_or_dirs(self.file_or_dir_to_clean)
 
         if self.accuracy_analyzer:
@@ -1199,8 +1149,7 @@ class OnnxToQNN:
         Returns:
             bool: 环境加载成功返回 True，失败返回 False。
         """
-        if sys.platform.startswith('win'):
-            # ---------------- Windows ----------------
+        if sys.platform.startswith('win'): # Windows
             envsetup_script = self.qnn_sdk_dir / 'bin' / 'envsetup.ps1'
             powershell_exe = shutil.which('powershell') or shutil.which('pwsh')
 
@@ -1232,8 +1181,7 @@ class OnnxToQNN:
 
             env_to_parse = env_block[1]
 
-        else:
-            # ---------------- Linux/Unix ----------------
+        else: # Linux/Unix
             envsetup_script = self.qnn_sdk_dir / 'bin/envsetup.sh'
             print("[OnnxToQNN] Setting up QAIRT Linux environment...")
             command = ('qairt_env_script=$1; set --; source "$qairt_env_script" '
@@ -1271,17 +1219,20 @@ class OnnxToQNN:
 
         return True
 
-    def modify_onnx_model(self, mean_rgb:list[list[int|float,]]=[[0, 0, 0]], std_rgb:list[list[int|float,]]=[[1, 1, 1]]):
-        self.tmp_work_dir.mkdir(exist_ok=True) # 确保模型工作目录存在
-
-        if not self.model_path.exists():
-            print(f"[OnnxToQNN] Error: ONNX file not found at {self.model_path}")
-            return None
-        
+    def modify_onnx_model(self, mean_rgb:list[list[int|float,]], std_rgb:list[list[int|float,]], normalize_model:bool) -> tuple[dict, list, list]:
         model = onnx.load_model(str(self.model_path))
+        onnx_model_info = get_onnx_model_info(model)
+        input_shapes = [tuple(d for d in i['shape']) for i in onnx_model_info['inputs']]
 
         # 归一化
-        model = normalize_onnx_model(model, mean_rgb, std_rgb)
+        if normalize_model:
+            model = normalize_onnx_model(model, mean_rgb, std_rgb)
+            calibration_mean = [[0] * input_shape[1] for input_shape in input_shapes]
+            calibration_std = [[1] * input_shape[1] for input_shape in input_shapes]
+
+        else: 
+            calibration_mean = mean_rgb
+            calibration_std = std_rgb
 
         model = reorder_onnx_nodes_by_input(model, 5)
         model = reorder_onnx_nodes_by_output(model, 10)
@@ -1294,7 +1245,9 @@ class OnnxToQNN:
         self.file_or_dir_to_clean.append(self.tmp_onnx_path)
         print(f"[OnnxToQNN] Copied ONNX file to {self.tmp_onnx_path}")
 
-    def convert_onnx_model(self, onnx_model_info:dict, set_input_order:str, quantization_overrides_path:str|None=None, output_dlc_name:str|None=None, input_network_path:str|None=None, is_quantized:bool=False) -> str|None:
+        return onnx_model_info, calibration_mean, calibration_std
+
+    def convert_onnx_model(self, onnx_model_info:dict, set_input_order:str, quant_overrides_path:str|None=None, output_dlc_name:str|None=None, input_network_path:str|None=None, is_quantized:bool=False) -> str|None:
         """
         Args:
             onnx_model_info (dict): 模型输入输出信息。
@@ -1336,10 +1289,10 @@ class OnnxToQNN:
         if not is_quantized and not self.dataset_path and not self.custom_calibration_data_path:
             quant_args += " --float_bitwidth 16"
 
-        if quantization_overrides_path:
-            self.file_or_dir_to_clean.append(quantization_overrides_path)
+        if quant_overrides_path:
+            self.file_or_dir_to_clean.append(quant_overrides_path)
 
-            quant_args += f" --quantization_overrides {quantization_overrides_path}"
+            quant_args += f" --quantization_overrides {quant_overrides_path}"
 
             if self.hybrid_quantizer is not None:
                 hybrid_quantization_dict = self.hybrid_quantizer.hybrid_quantization
@@ -1362,125 +1315,34 @@ class OnnxToQNN:
         else:
             return None
         
-    def generate_calibration_data(self, onnx_model_info:dict, set_input_order:str) -> str|None:
-        """
-        生成校准数据
-        
-        Args:
-            onnx_model_info (dict): 模型信息，包含输入尺寸
-        
-        Returns:
-            list[str] | None: 校准数据文件路径列表，每个输入对应一个文件
-        """
+    def generate_calibration_data(self, onnx_model_info:dict, calib_mean:list, calib_std:list, set_input_order:str) -> str:
+        output_dir = self.tmp_work_dir / "calibration_data"
+        output_dir.mkdir(parents=True, exist_ok=True)
+        index_txt_path = str(output_dir / "calibration_data_index.txt")
+        self.file_or_dir_to_clean.append(output_dir)
 
-        dataset_path_list = read_dataset_txt_to_list(self.dataset_path)
-        
-        try:
-            calibration_files = [] # 为每个输入创建目录和文件列表
-            for idx, input_info in enumerate(onnx_model_info["inputs"]):
-                # 创建输出目录
-                output_dir = self.tmp_work_dir / f"calibration_data_for_input{idx + 1}"
-                output_dir.mkdir(parents=True, exist_ok=True)
-                self.file_or_dir_to_clean.append(output_dir)
+        dataset_preparator = DatasetPreparator(self.dataset_path, onnx_model_info, set_input_order)
+        dataset_preparator.save_datasets(output_dir, index_txt_path, calib_mean, calib_std, data_format=".raw")
+        self.file_or_dir_to_clean.append(index_txt_path)
 
-                # 获取当前输入的尺寸
-                input_shape = input_info["shape"]
-                if len(input_shape) != 4 or input_shape[0] != 1:
-                    print(f"[OnnxToQNN] Error: Unsupported input shape for input {idx + 1}")
-                    continue
-
-                height, width = input_shape[2], input_shape[3]
-
-                calibration_data_list = []
-                save_buffer:list[tuple[np.ndarray, str]] = []
-
-                # 处理每张图片
-                for j, one_line_paths_list in enumerate(dataset_path_list):
-                    full_img_path = one_line_paths_list[idx]
-
-                    # 使用OpenCV读取图片
-                    img = cv2.imread(full_img_path)
-                    if img is None:
-                        print(f"[OnnxToQNN] Warning: Could not read image {full_img_path}")
-                        continue
-
-                    # 等比缩放 + 居中填充 + BGR转RGB + 布局/类型转换 (复用 utils.letterbox_image)
-                    img_float = letterbox_image(
-                        img,
-                        (width, height),
-                        output_format=set_input_order,
-                        output_dtype='float32',
-                    )
-
-                    # 调试窗口: 显示处理后的图像 (RGB -> BGR 保持颜色正确)
-                    display_img = img_float.squeeze().astype(np.uint8)
-                    if set_input_order == 'nhwc':
-                        display_img = display_img
-                    else:
-                        display_img = np.transpose(display_img, (1, 2, 0))
-                    cv2.imshow("padded_image", cv2.cvtColor(display_img, cv2.COLOR_RGB2BGR))
-                    cv2.waitKey(1)
-
-                    # 生成输出文件名
-                    base_name = os.path.splitext(os.path.basename(full_img_path))[0]
-                    output_path = os.path.join(output_dir, f"{base_name}.raw")
-
-                    calibration_data_list.append(output_path)
-
-                    save_buffer.append((img_float, output_path))
-                    if len(save_buffer) >= 16:
-                        NumpySaver.save_numpy_array(save_buffer, ".raw")
-                        save_buffer.clear()
-
-
-                cv2.destroyAllWindows()
-                # 等待所有文件保存任务完成
-                NumpySaver.save_numpy_array(save_buffer, ".raw")
-                NumpySaver.flush_writes_and_close()
-                save_buffer.clear()
-
-                file_list = [os.path.abspath(file_path) for file_path in calibration_data_list]
-                calibration_files.append(file_list)
-
-
-            # 创建当前输入的校准数据索引文件
-            calibration_data_index = self.tmp_work_dir / f"calibration_data.txt"
-            with open(str(calibration_data_index), 'w') as f:
-                # 使用zip_longest处理不等长列表，空值用空字符串填充
-                for row in zip_longest(*calibration_files, fillvalue=''):
-                    # 过滤掉空字符串，但保留位置（这样列对齐）
-                    formatted_row = ' '.join(item if item else '' for item in row)
-                    f.write(formatted_row + '\n')
-                print(f"[OnnxToQNN] {calibration_data_index} created listing {len(calibration_files)} columns.")
-
-            print("[OnnxToQNN] Calibration data generation completed successfully!")
-
-            self.file_or_dir_to_clean.append(calibration_data_index)
-            for file_list in calibration_files:
-                self.file_or_dir_to_clean.extend(file_list)
-
-            return calibration_data_index
-
-        except Exception as e:
-            print(f"[OnnxToQNN] Error generating calibration data: {str(e)}")
-            return None
+        print("[OnnxToQNN] Calibration data generation completed successfully!")
+        return index_txt_path
 
     def quantize_model(self, dlc_model_path:str, calibration_data_index_path:str) -> str|None:
-        # input_dlc
-        dlc_model_file = Path(dlc_model_path)
-
-        # input_list
-        input_list_str = str(calibration_data_index_path)
+        dlc_model_file = Path(dlc_model_path) # input_dlc
+        input_list_path = str(calibration_data_index_path) # input_list
 
         # output_dlc
         quantized_dlc_path = dlc_model_file.parent / f"{dlc_model_file.stem}_quantized.dlc"
 
         # quantization
-        weights_bitwidth, act_bitwidth = parse_bitwidth(self.quantize_args['bitwidth'])
+        is_float_bitwidth, weights_bitwidth, act_bitwidth = parse_bitwidth(self.quantize_args['bitwidth'])
 
         quantize_args = f'--weights_bitwidth {weights_bitwidth} --act_bitwidth {act_bitwidth}'
         quantize_args += f' --param_quantizer_calibration {self.quantize_args["param_quant_method"]}'
         quantize_args += f' --act_quantizer_calibration {self.quantize_args["act_quant_method"]}'
+        quantize_args += f' --use_per_channel_quantization'
+
         # 以下参数仅在显式指定(非 None)时追加，未指定使用 qairt-quantizer 默认值
         if self.quantize_args['bias_bitwidth'] is not None:
             quantize_args += f' --bias_bitwidth {self.quantize_args["bias_bitwidth"]}'
@@ -1488,7 +1350,6 @@ class OnnxToQNN:
             quantize_args += f" --param_quantizer_schema {self.quantize_args['param_quant_schema']}"
         if self.quantize_args['act_quant_schema'] is not None:
             quantize_args += f" --act_quantizer_schema {self.quantize_args['act_quant_schema']}"
-        quantize_args += f' --use_per_channel_quantization'
         if self.quantize_args["use_cle_algorithm"]:
             quantize_args += " --apply_algorithms cle"
 
@@ -1496,7 +1357,7 @@ class OnnxToQNN:
 
         # build command
         exe_qairt_quantizer = QAIRTScript.get_tool('qairt-quantizer')
-        command = f'{exe_qairt_quantizer} --input_dlc {dlc_model_path} --input_list {input_list_str} --output_dlc {quantized_dlc_path} {quantize_args} {extra_args}'
+        command = f'{exe_qairt_quantizer} --input_dlc {dlc_model_path} --input_list {input_list_path} --output_dlc {quantized_dlc_path} {quantize_args} {extra_args}'
 
         with temporary_chdir(self.tmp_work_dir):
             return_code = run_command(command, signature="[OnnxToQNN]")
@@ -1514,11 +1375,11 @@ class OnnxToQNN:
     def write_config_file(self, dlc_model_path:str) -> str:
         dlc_model_file = Path(str(dlc_model_path))
 
-        config_backend_path = dlc_model_file.parent / "config_backend.json"
-        config_file_path = dlc_model_file.parent / "config_file.json"
+        config_backend_path = str(dlc_model_file.parent / "config_backend.json")
+        config_file_path = str(dlc_model_file.parent / "config_file.json")
 
         architecture_config = self.architecture_dict[self.target_platform]
-        graph_name = Path(dlc_model_path).stem # self.tmp_onnx_path.stem 
+        graph_name = Path(dlc_model_path).stem
 
         # 创建配置字典
         config_backend = {
@@ -1546,19 +1407,19 @@ class OnnxToQNN:
         config_file = {
             "backend_extensions": {
                 "shared_library_path": shared_library,
-                "config_file_path": str(config_backend_path)
+                "config_file_path": config_backend_path
             }
         }
 
         # 将配置写入JSON文件
-        with open(str(config_backend_path), 'w') as f:
+        with open(config_backend_path, 'w') as f:
             json.dump(config_backend, f, indent=4)  # indent=4 使输出格式化，更易读
 
-        with open(str(config_file_path), 'w') as f:
+        with open(config_file_path, 'w') as f:
             json.dump(config_file, f, indent=4)
 
-        self.file_or_dir_to_clean.append(str(config_backend_path))
-        self.file_or_dir_to_clean.append(str(config_file_path))
+        self.file_or_dir_to_clean.append(config_backend_path)
+        self.file_or_dir_to_clean.append(config_file_path)
         
         print(f"[OnnxToQNN] Config file created at: {config_backend_path}")
         return config_file_path
