@@ -733,24 +733,19 @@ def reorder_onnx_nodes_by_output(model:onnx.ModelProto, max_depth:int=10, aggres
 
 def find_hybrid_subgraph_nodes(model:onnx.ModelProto, custom_hybrid:list[list[str]], warn_prefix:str='') -> list[int]:
     """
-    识别混合量化子图节点：对每个 [输入张量, 输出张量] 对，找出"输入张量下游 ∩ 输出张量
-    上游"的所有节点下标并取并集（按节点下标升序，保证确定性）。
+    选出每组 [输入张量, 输出张量] 的"下游 ∩ 上游"节点并集（升序）。
 
-    供 QAIRT quantization_overrides 生成（QnnHybridQuantGen.generate_hybrid_quantization_overrides）
-    与 AIMET 混合精度张量查找（AimetOnnxQuantizer._find_subgraph_tensors）共用，
-    避免两份几乎相同的 producer/consumers/downstream/upstream 搜索逻辑重复维护。
+    再做一次出口封口：把"消费者全在子图外"的节点移出（边界是模型输出时除外），避免高精度
+    一路渗到图输出——量化器不在区域出口插 Convert，图输出的 dtype 与编码会错配。出口节点的
+    上游仍在子图内时，出口张量本身仍继承高精度，覆盖范围不变。
 
     Args:
-        model (onnx.ModelProto): ONNX 模型（读取 graph.node / graph.input）。
-        custom_hybrid (list[list[str]]): 每个内层列表为 [输入张量, 输出张量]；
-            张量名也可以是节点名（自动取该节点第一个输出张量作为边界）。
-        warn_prefix (str): 某个子图无节点时的警告前缀（如 '[AIMET] '）。
+        model: ONNX 模型 (onnx.ModelProto)
+        custom_hybrid: [[输入张量, 输出张量], ...]，元素也可以是节点名 (list[list[str]])
+        warn_prefix: 日志前缀，如 '[AIMET] ' (str)
 
     Returns:
-        list[int]: 子图节点下标列表（升序，保证确定性）。
-
-    Raises:
-        ValueError: pair 格式错误，或张量/节点名在模型中不存在。
+        nodes: 子图节点下标，升序 (list[int])
     """
     nodes = list(model.graph.node)
 
@@ -821,7 +816,26 @@ def find_hybrid_subgraph_nodes(model:onnx.ModelProto, custom_hybrid:list[list[st
             print(f"{warn_prefix}Warning: no nodes found between '{in_tensor}' and '{out_tensor}', skipped")
         middle |= sub_middle
 
-    return sorted(middle)
+    # 出口封口：见 docstring。边界是模型输出时不封（输出后无处插 Convert）。
+    graph_outputs = {out.name for out in model.graph.output}
+    sealed: set[int] = set()
+    for idx in middle:
+        outputs = [out for out in nodes[idx].output if out]
+        if not outputs or any(out in graph_outputs for out in outputs):
+            continue
+        # 所有输出都有消费者，且消费者全在子图外（混合消费时封口会让子图内那一支失去 16bit）
+        if not all(consumers.get(out) and all(c not in middle for c in consumers[out])
+                   for out in outputs):
+            continue
+        # 产者没有子图内的输入时不封：移出后该节点会整个退出 16bit 区域
+        if not any(producer.get(inp) in middle for inp in nodes[idx].input):
+            continue
+        sealed.add(idx)
+
+    if sealed:
+        print(f"{warn_prefix}sealed {len(sealed)} subgraph exit node(s) at global bitwidth")
+
+    return sorted(middle - sealed)
 
 
 def get_onnx_model_info(onnx_model_or_path:onnx.ModelProto|str) -> dict[str, list[dict[str, list[int|str]]]]|None:

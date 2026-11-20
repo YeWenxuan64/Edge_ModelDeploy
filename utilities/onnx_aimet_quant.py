@@ -266,7 +266,7 @@ class AimetOnnxQuantizer:
         - 精度分析：set_do_accuracy_analysis()，convert() 内生成 FP32 vs QDQ 逐层报告。
     """
 
-    def __init__(self, model_path:str, quantized_model_path:str|None, dataset_path:str|None=None, config_file:str|None=None):
+    def __init__(self, model_path:str, quantized_model_path:str|None, dataset_path:str|None=None, config_file:str|None=None, tmp_work_dir:str|None=None):
         """
         创建量化器，保存模型路径、校准数据与 quantsim_config 配置。
 
@@ -283,9 +283,12 @@ class AimetOnnxQuantizer:
         self.model_path = Path(model_path).resolve()
         sanitize_model_name = sanitize_name(self.model_path.stem)
 
-        # 临时工作目录：默认 utilities/tmp onnx_to_qnn 的 utilities/tmp 一致）
-        tmp_dir = Path(__file__).resolve().parent / 'tmp'
-        self.tmp_work_dir = tmp_dir / f"{sanitize_model_name}_to_qdq_onnx"
+        # 临时工作目录
+        if tmp_work_dir is None:
+            tmp_dir = Path(__file__).resolve().parent / 'tmp'
+            self.tmp_work_dir = tmp_dir / f"{sanitize_model_name}_to_qdq_onnx"
+        else:
+            self.tmp_work_dir = Path(tmp_work_dir).resolve()
         
         self.modified_model_path = self.tmp_work_dir / f"{sanitize_model_name}.onnx"
 
@@ -293,7 +296,7 @@ class AimetOnnxQuantizer:
             self.quantized_model_path = Path(quantized_model_path).resolve()
 
         else:
-            self.quantized_model_path = self.tmp_work_dir / f"{self.model_path.stem}_qdq.onnx"
+            self.quantized_model_path = self.tmp_work_dir / f"{sanitize_model_name}_qdq.onnx"
 
         # dataset_path 可为 None：此时默认走自定义校准集（use_custom_calibration_data）
         self.dataset_path = dataset_path
@@ -305,7 +308,7 @@ class AimetOnnxQuantizer:
         self.accuracy_analyzer = None
         self.file_or_dir_to_clean:list = []
         self.file_or_dir_to_clean.append(self.tmp_work_dir)
-        self.model_info:dict|None = None
+        self.onnx_model_info:dict|None = None
 
         # 位宽 / 偏置位宽由 set_quantization_method 设置（默认 w8a8）
         self.set_quantization_method()
@@ -486,7 +489,7 @@ class AimetOnnxQuantizer:
                 "No calibration data provided: set dataset_path or call "
                 "use_custom_calibration_data(...) before convert().")
 
-        dataset_preparator = DatasetPreparator(calibration_datasets, self.model_info, image_tensor_order="nchw")
+        dataset_preparator = DatasetPreparator(calibration_datasets, self.onnx_model_info, image_tensor_order="nchw")
         calib_iterator = dataset_preparator.datasets_to_iterator(calibration_mean, calibration_std)
 
         # 5. AIMET 2.x 量化（使用 normalize_model 处理后的模型）
@@ -546,9 +549,9 @@ class AimetOnnxQuantizer:
         print(f"[AIMET] onnx opset set to 18")
 
 
-        self.model_info = get_onnx_model_info(model)
-        input_shapes = [tuple(d for d in i['shape']) for i in self.model_info['inputs']]
-        print(f"Model info: {self.model_info}")
+        self.onnx_model_info = get_onnx_model_info(model)
+        input_shapes = [tuple(d for d in i['shape']) for i in self.onnx_model_info['inputs']]
+        print(f"[AIMET] Model info: {self.onnx_model_info}")
 
         if normalize_model:
             # 通过共享的 utils.normalize_onnx_model 把归一化烘焙进模型（1x1 Conv；mean=0/std=1 时内部自动跳过），校准输入保持原始 0-255 像素

@@ -1,7 +1,6 @@
 import os
 import sys
 import json
-import copy
 import ctypes
 import platform
 import shutil
@@ -163,47 +162,20 @@ class QAIRTScript:
 
 
 class QnnHybridQuantGen:
-    """混合量化：把目标区域的精度写进 quantization_overrides，交给 QAIRT 原有两步流程。
+    """
+    混合量化：把目标区域的激活位宽写进 quantization_overrides，交给 QAIRT 两步流程。
 
-    流程（与"先浮点转换、再统一量化"完全一致，只是中间多带一份 overrides）：
-        ① qairt-converter --quantization_overrides <目标层 overrides> -> 全浮点 DLC
-           overrides 以量化元数据形式随 DLC 携带（此时没给校准数据，模型本身仍是浮点）。
-        ② qairt-quantizer --input_list <校准数据>（全局位宽，如 w8a8）
-           量化器识别 DLC 里已注入的编码：目标层按注入位宽，其余张量按全局位宽校准补齐
-           -> 混合精度 DLC。
-        ③ write_config_file / generate_context_binary_model 不变。
-
-    注入内容按位宽分两种（实测结论）：
-    - w8a16 / 浮点：**只注入激活**（只写位宽/类型，0.6.1 schema）。
-        bias(32bit 定点) 的 scale = weight_scale × activation_scale、PReLU coeff 等激活域
-        参数、以及权重的 per-channel 量化，都由量化器按注入的激活精度重算，天然自洽。
-        一旦把权重/bias 也注入（哪怕只写位宽），量化器会认为该参数"已给定"而跳过校准：
-        权重丢掉 per-channel（8 条塌成 1 条）、bias 偏约 2^Δbw 倍（实测 w8a16 下 bias scale
-        从 2.9e-08 变成 4.1e-10）。注入条目数还决定粒度：1 条 = per-tensor，N 条 =
-        per-channel，而 per-channel 必须对称且带 offset（"Axis quantization is required to
-        be symmetric..."），只写位宽会被 converter 直接拒绝。
-    - w16a16：必须注入**带完整校准的 16bit 权重编码**（A16W16 要求权重对称、per-channel 每条
-      带 min/max/scale/offset）。这些数值只能来自真实校准，所以在类内部调用
-      quantize_w16a16_reference() 跑一遍全图 16/16 校准（带 --restrict_quantization_steps
-      "-0x8000 0x7F7F"），再取目标 op 的激活/权重编码合并进 overrides。
-
-    已知平台能力（实测 2.46，供排查参考）：
-        - w8a16：v68 起可用；
-        - w16a16：需要 dsp_arch >= v73（v68 报 "has incorrect Value 68, expected >= 73"）；
-        - fp16：qcs6490(v68) 报 "The SocModel doesn't support FP16"，qcs8550(v73) 通过；
-        - w16a8 组合在 HTP op 定义中不存在（16bit 权重必须配 16bit 激活），构造期拒绝。
+    converter 带 overrides 转出浮点 DLC（编码随 DLC 携带），quantizer 再用校准补齐其余张量。
+    只注入激活位宽/类型：bias、PReLU coeff、权重 per-channel 都由量化器按注入精度重算；
+    手动注入权重/bias 会让量化器跳过校准（丢 per-channel、bias 偏 2^Δbw 倍）。
+    w16a16 不在 QAIRT 路径支持（走 AIMET）；f16 需要目标 SoC 支持（qcs6490/v68 不支持）。
     """
 
-    # v0.6.1 quantization_overrides 的对称性取值：'is_symmetric' 为字符串 "true"/"false"
     SUPPORTED_SCHEMAS = ('asymmetric', 'symmetric')
+    SUPPORTED_REGION_BITWIDTHS = ('w8a8', 'w8a16', 'f16', 'f32')
 
-    # A16W16 硬性要求：int16 权重范围 0x8000~0x7F7F（Hexagon 限制），必须传给 quantizer
-    INT16_RESTRICT_STEPS = "-0x8000 0x7F7F"
-
-    # 这些算子的整数语义要求输入/输出编码一致（拼接/搬运类：多个输入的整数值必须同一套
-    # scale/offset 才能拼接/搬移），工具会把整链按最小位宽拉齐。区域升级时必须要求它们的
-    # 所有由节点产生的输入都已升级，否则会产生不一致编码（实测 /ssh1/Concat 变成
-    # "bitwidth 16 + scale=range/255"，随后 Relu 输出全 0，整网精度崩掉）。
+    # 整数语义要求输入/输出同编码的算子（拼接/搬运类）。区域升级时它们的输入必须全在区域内，
+    # 否则工具按最小位宽拉齐，产出"16bit 标记 + 8bit scale"的坏编码。
     ENCODING_FIXED_OPS = {
         'Concat', 'Transpose', 'Reshape', 'Squeeze', 'Unsqueeze', 'Flatten', 'Expand',
         'Slice', 'Pad', 'Resize', 'Upsample', 'Gather', 'GatherElements', 'GatherND',
@@ -211,41 +183,25 @@ class QnnHybridQuantGen:
         'SpaceToDepth', 'TopK', 'Shape', 'Split', 'ScatterND', 'ScatterElements',
     }
 
-    def __init__(self, custom_hybrid:list[list[str]], bitwidth:str='w8a16', act_quant_schema:str|None=None,
-                 converter:'OnnxToQNN|None'=None):
+    def __init__(self, custom_hybrid:list[list[str]], bitwidth:str='w8a16', act_quant_schema:str|None=None):
         """
-        只保存用户输入（层范围 + 精度）；scale/offset/bias 全部由 qairt-quantizer 算。
+        记录区域与位宽；'[X, X]' 表示只选该节点本身。
+        """
 
-        Args:
-            custom_hybrid: [输入张量, 输出张量] 对列表（节点名亦可，取输出张量）；
-                [X, X] 表示只选该节点本身。
-            bitwidth: 量化位宽字符串 'w<W>a<A>'，默认 'w8a16'。可选：
-                'w8a16'（只注入激活，权重沿用全局 int8）/'w16a16'（内部先跑一遍 16/16
-                校准，注入激活 + 完整 per-channel 权重编码）。'w16a8' 被拒绝。
-            float_bitwidth: 若设置(16/32)，区域保持浮点(FP16/FP32)：激活按 float 注入，
-                权重/bias 由 converter 的三件套规则自动跟随。
-            act_quant_schema: 注入激活的对称性，'asymmetric'/'symmetric'；
-                None(默认) 表示不写 is_symmetric。
-            converter: 所属 OnnxToQNN 实例。w16a16 需要用它的 converter/quantizer 设置与
-                工作目录跑一次 16/16 校准；为 None 时 w16a16 不可用。
-        """
+        if act_quant_schema is not None and act_quant_schema not in self.SUPPORTED_SCHEMAS:
+            raise ValueError(f"act_quant_schema must be one of {self.SUPPORTED_SCHEMAS} or None")
 
         is_float_bitwidth, weights_bitwidth, act_bitwidth = parse_bitwidth(bitwidth)
 
-        if is_float_bitwidth:
+        if is_float_bitwidth is True:
             dtype = 'float'
             act_quant_schema = None
+
         else:
             dtype = 'int'
 
-        if not isinstance(custom_hybrid, list) or not custom_hybrid:
-            raise ValueError('custom_hybrid must be a non-empty list of [input_tensor, output_tensor] pairs')
-
-        if act_quant_schema is not None and act_quant_schema not in self.SUPPORTED_SCHEMAS:
-            raise ValueError(f"act_quant_schema must be one of {self.SUPPORTED_SCHEMAS} or None, "
-                             f"got {act_quant_schema!r}")
-
-        self.converter = converter
+        self.hybrid_subgraphs = custom_hybrid
+        self.hybrid_bitwidth = bitwidth
         self.hybrid_quantization = {
             "custom_hybrid": custom_hybrid,
             "dtype": dtype,
@@ -253,524 +209,185 @@ class QnnHybridQuantGen:
             "act_bitwidth": act_bitwidth,
             "act_quant_schema": act_quant_schema,
         }
-        print(f"[QnnHybridQuantGen] Hybrid quantization is set: {self.hybrid_quantization}")
 
-    def _collect_target_tensors(self, model):
-        """按 custom_hybrid 选择 ONNX 子图，返回区域内节点下标与张量名。
+        print(f"[QnnHybridQuantGen] Hybrid quantization is set: {self.hybrid_quantization}.")
 
-        选区支持两种写法：
-        - [输入张量, 输出张量]：取两者之间的所有节点（find_hybrid_subgraph_nodes）；
-        - [X, X]（单层写法，X 为节点名或张量名）：只选该节点本身。
-          （[X, X] 不能交给下游∩上游的搜索：节点不是自身输出的消费者，交集恒为空。）
-
-        Returns:
-            (middle, activation_names, weight_names)
-            middle: 区域内节点下标（升序）
-            activation_names: 区域内节点产生的激活张量名
-            weight_names: 区域内节点消费的权重 initializer（Conv/ConvTranspose/Gemm 的第 3 个
-                输入是 bias，由量化器按精度重算，故不计入；仅 w16a16 使用该返回值）
+    def check_bitwidth_compatibility(self):
         """
-        nodes = list(model.graph.node)
-        custom_hybrid = self.hybrid_quantization["custom_hybrid"]
+        QAIRT 路径只支持 w8a8/w8a16/f16/f32；w16a16 请走 AIMET。
+        """
 
-        def resolve_single_node(name: str) -> int:
-            """把 [X, X] 解析为节点下标：X 可以是节点名或该节点的任一输出张量名。"""
+        if self.hybrid_bitwidth not in self.SUPPORTED_REGION_BITWIDTHS:
+            raise ValueError(f"bitwidth must be one of {self.SUPPORTED_REGION_BITWIDTHS}; "
+                             "w16a16 is only supported on the AIMET path (set_use_aimet())")
+
+    def _collect_target_tensors(self, model:onnx.ModelProto) -> list[str]:
+        """
+        选出区域内节点，返回要注入高精度的激活张量名（按节点下标排序）。
+        """
+
+        def find_node(nodes:list[onnx.NodeProto], name:str) -> int:
+            """
+            节点名或输出张量名转节点下标。
+            """
+
             for idx, n in enumerate(nodes):
                 if n.name == name or name in n.output:
                     return idx
+
             raise ValueError(f"Tensor or node '{name}' not found in the model")
 
-        single_node_ids: set[int] = set()
-        range_pairs: list[list[str]] = []
-        for pair in custom_hybrid:
-            if len(pair) != 2:
-                raise ValueError(f"Each custom_hybrid pair must be [input_tensor, output_tensor], got {pair}")
-            if pair[0] == pair[1]:
-                single_node_ids.add(resolve_single_node(pair[0]))
-            else:
-                range_pairs.append(list(pair))
+        nodes = list(model.graph.node)
+        producer = {out: idx for idx, n in enumerate(nodes) for out in n.output if out}
 
-        middle: set[int] = set(single_node_ids)
-        if range_pairs:
-            middle |= set(find_hybrid_subgraph_nodes(model, range_pairs))
-
-        if not middle:
-            raise ValueError("no nodes selected for hybrid quantization")
-        middle = sorted(middle)
-
-        initializers = {init.name for init in model.graph.initializer}
-
-        bias_names = set()
-        for n in nodes:
-            if n.op_type in ("Conv", "ConvTranspose", "Gemm") and len(n.input) > 2:
-                bias_names.add(n.input[2])
-
-        # 生产链闭合（producer closure）：只有"所有由节点产生的输入都已升级"的节点才能升级。
-        # 否则 Concat 这类多输入算子会有一个区域外(8bit)输入，工具会按文档规则把该链取
-        # 最小位宽，产出"16bit 标记 + 8bit scale"的不一致编码 → 该张量及其下游全崩
-        # （实测：/ssh1/Concat 变成 bw16 + scale=range/255，随后 Relu 输出全 0）。
-        # graph input 与 initializer 不参与判断（整图升级时首层也能升级）。
-        producer: dict[str, int] = {}
-        for idx, n in enumerate(nodes):
-            for out in n.output:
-                if out:
-                    producer[out] = idx
-
-        upgradable: set[int] = set()
-        for idx in middle:
-            n = nodes[idx]
-            # 只有"整数语义要求输入输出编码一致"的算子才需要闭合：它们会把整链拉齐到
-            # 最小位宽，混入区域外(8bit)输入时就产生 (16bit 标记 + 8bit scale) 的不一致编码。
-            # 普通计算算子(Conv/FC/Add/激活...)可以在输入侧插 Convert，不受这条限制。
-            if n.op_type in self.ENCODING_FIXED_OPS:
-                blocked_by = []
-                for inp in n.input:
-                    up = producer.get(inp)
-                    if up is None:
-                        continue                  # graph input / initializer：不阻塞
-                    if up not in upgradable:
-                        blocked_by.append(inp)
-                if blocked_by:
-                    continue
-            upgradable.add(idx)
-
-        # 反向收敛（consumer closure）：被升级的张量如果喂给"编码一致"算子，而那个算子还有
-        # 未升级的输入（典型：Concat 拼接区域内外两侧），工具会把整链拉齐到最小位宽并产出
-        # 不一致编码（实测 /ssh1/Concat 变成 bw16 + scale=range/255，随后 Relu 全 0）。
-        # 因此必须把该张量的产者降回全局位宽，并迭代到稳定。
         consumers: dict[str, list[int]] = {}
         for idx, n in enumerate(nodes):
             for inp in n.input:
                 consumers.setdefault(inp, []).append(idx)
 
+        # 选区：range pair 交给 find_hybrid_subgraph_nodes；[X, X] 只取该节点本身
+        single: set[int] = set()
+        ranges: list[list[str]] = []
+        for pair in self.hybrid_quantization['custom_hybrid']:
+            if len(pair) != 2:
+                raise ValueError(f"Each custom_hybrid pair must be [input, output], got {pair}")
+
+            if pair[0] == pair[1]:
+                single.add(find_node(nodes, pair[0]))
+
+            else:
+                ranges.append(pair)
+
+        middle = set(single)
+        if ranges:
+            middle |= set(find_hybrid_subgraph_nodes(model, ranges))
+
+        if not middle:
+            raise ValueError("no nodes selected for hybrid quantization")
+
+        # 编码一致算子（Concat/Reshape…）要求整链同编码，混入区域外输入会被工具按最小位宽
+        # 拉齐；把这类算子及其上游逐轮降级，直到稳定。
+        upgradable = set(middle)
         changed = True
+
         while changed:
             changed = False
-            upgraded_tensors = set()
-            for idx in upgradable:
-                for out in nodes[idx].output:
-                    if out:
-                        upgraded_tensors.add(out)
+            upgraded = {out for idx in upgradable for out in nodes[idx].output if out}
 
             for idx in list(upgradable):
-                downgrade = False
-                for out in nodes[idx].output:
+                node = nodes[idx]
+
+                producer_ok = True
+                if node.op_type in self.ENCODING_FIXED_OPS:
+                    for inp in node.input:
+                        upper = producer.get(inp)
+                        if upper is not None and upper not in upgradable:
+                            producer_ok = False
+                            break
+
+                consumer_ok = True
+                for out in node.output:
                     if not out:
                         continue
-                    for consumer_idx in consumers.get(out, []):
-                        consumer = nodes[consumer_idx]
+
+                    for c in consumers.get(out, []):
+                        consumer = nodes[c]
                         if consumer.op_type not in self.ENCODING_FIXED_OPS:
                             continue
+
                         for inp in consumer.input:
-                            producer_idx = producer.get(inp)
-                            if producer_idx is None:
-                                continue
-                            if inp not in upgraded_tensors:
-                                downgrade = True
+                            if producer.get(inp) is not None and inp not in upgraded:
+                                consumer_ok = False
                                 break
-                        if downgrade:
+
+                        if consumer_ok is False:
                             break
-                    if downgrade:
+
+                    if consumer_ok is False:
                         break
-                if downgrade:
+
+                if producer_ok is False or consumer_ok is False:
                     upgradable.discard(idx)
                     changed = True
 
-        activation_names: list[str] = []
-        weight_names: list[str] = []
-        blocked_nodes: list[str] = []
-        seen_act: set[str] = set()
-        seen_param: set[str] = set()
+        activation_names = [out for idx in sorted(upgradable) for out in nodes[idx].output if out]
 
-        for idx in middle:
-            n = nodes[idx]
-            if idx not in upgradable:
-                if n.output:
-                    blocked_nodes.append(n.name or n.output[0])
-                else:
-                    blocked_nodes.append(n.name or str(idx))
-                continue
-            for out in n.output:
-                if out and out not in seen_act:
-                    seen_act.add(out)
-                    activation_names.append(out)
-            for inp in n.input:
-                if inp not in initializers:
-                    continue
-                if inp in seen_param:
-                    continue
-                seen_param.add(inp)
-                if inp in bias_names:
-                    continue
-                weight_names.append(inp)
+        if len(upgradable) < len(middle):
+            print(f"[QnnHybridQuantGen] {len(middle) - len(upgradable)} region nodes kept at global bitwidth.")
 
-        if blocked_nodes:
-            print(f"[QnnHybridQuantGen] {len(blocked_nodes)} region nodes kept at global bitwidth "
-                  f"(their inputs come from outside the region): {blocked_nodes[:5]}")
+        return activation_names
 
-        return middle, activation_names, weight_names
-
-    def quantize_w16a16_reference(self, dlc_model_path:str, calibration_data_index_path:str,
-                                  output_dlc_name:str) -> tuple[str|None, str|None]:
-        """w16a16 专用量化入口：对干净浮点 DLC 跑一遍全图 16/16 校准，产出参考编码。
-
-        只被 _build_reference_16bit_encodings 调用，参数固定不动：
-        - 位宽固定 w16a16（A16W16）；
-        - 权重 symmetric + 激活 asymmetric（A16W16 要求权重对称）；
-        - 固定加 --restrict_quantization_steps（Hexagon int16 权重范围 0x8000~0x7F7F）。
-        校准方法/bias/per-channel/CLE 沿用 converter 的全局设置。
-        dump 出的编码固定写到 <输出DLC去扩展名>_encoding.json。
+    def generate_hybrid_quantization_overrides(self, tmp_onnx_path:str) -> str|None:
+        """
+        生成 0.6.1 overrides（只写激活的位宽/类型）。
 
         Returns:
-            (quantized_dlc_path, encoding_json_path)；失败返回 (None, None)。
+            overrides_path: overrides JSON 路径，失败时 None (str|None)
         """
-        if self.converter is None:
-            print("[QnnHybridQuantGen] Error: no OnnxToQNN converter bound, cannot quantize")
-            return None, None
 
-        quantize_args = self.converter.quantize_args
-
-        quantized_dlc_path = Path(dlc_model_path).parent / f"{output_dlc_name}.dlc"
-        encoding_json_path = quantized_dlc_path.with_name(f"{quantized_dlc_path.stem}_encoding.json")
-
-        args = '--weights_bitwidth 16 --act_bitwidth 16'
-        args += f' --param_quantizer_calibration {quantize_args["param_quant_method"]}'
-        args += f' --act_quantizer_calibration {quantize_args["act_quant_method"]}'
-        if quantize_args["bias_bitwidth"] is not None:
-            args += f' --bias_bitwidth {quantize_args["bias_bitwidth"]}'
-        args += ' --param_quantizer_schema symmetric --act_quantizer_schema asymmetric'
-        args += ' --use_per_channel_quantization'
-        if quantize_args["use_cle_algorithm"]:
-            args += ' --apply_algorithms cle'
-        args += f' --restrict_quantization_steps "{self.INT16_RESTRICT_STEPS}"'
-        args += ' --dump_encoding_json --target_backend HTP'
-
-        exe_qairt_quantizer = QAIRTScript.get_tool('qairt-quantizer')
-        command = (f'{exe_qairt_quantizer} --input_dlc {dlc_model_path} '
-                   f'--input_list {calibration_data_index_path} '
-                   f'--output_dlc {quantized_dlc_path} {args}')
-
-        with temporary_chdir(self.converter.tmp_work_dir):
-            return_code = run_command(command, signature="[QnnHybridQuantGen]")
-
-        self.converter.file_or_dir_to_clean.append(self.converter.tmp_work_dir / 'output')
-
-        if return_code != 0 or not encoding_json_path.exists():
-            print("[QnnHybridQuantGen] Error during hybrid reference quantization.")
-            return None, None
-
-        self.converter.file_or_dir_to_clean.append(quantized_dlc_path)
-        self.converter.file_or_dir_to_clean.append(encoding_json_path)
-        return str(quantized_dlc_path), str(encoding_json_path)
-
-    def _build_reference_16bit_encodings(self, onnx_model_info:dict, set_input_order:str,
-                                        calibration_data_index_path, tmp_onnx_path:str) -> dict|None:
-        """w16a16 用：先在干净浮点 DLC 上跑一遍全图 16/16 校准（带 int16 restrict），
-        返回该精度下的完整编码（0.6.1 dict）。
-
-        A16W16 要求 16bit 权重对称、per-channel 每条都要带 min/max/scale/offset，这些数值
-        只能来自真实校准，所以这里必须多跑一遍；本函数产出的 DLC/编码都是中间产物。
-        """
-        if self.converter is None:
-            print("[QnnHybridQuantGen] Error: w16a16 needs a bound OnnxToQNN converter")
-            return None
-        if not calibration_data_index_path:
-            print("[QnnHybridQuantGen] Error: w16a16 needs calibration data (dataset_path / "
-                  "use_custom_calibration_data)")
-            return None
-
-        # ① 干净浮点 DLC（不带 overrides），供 16/16 校准使用
-        stem = Path(tmp_onnx_path).stem
-        clean_float_dlc = self.converter.convert_onnx_model(
-            onnx_model_info, set_input_order,
-            quant_overrides_path=None,
-            output_dlc_name=f"{stem}_hybrid_float",
-        )
-        if clean_float_dlc is None:
-            print("[QnnHybridQuantGen] Error: failed to convert clean float DLC for w16a16 reference")
-            return None
-
-        # ② 全图 16/16 校准：权重强制 symmetric，并加 A16W16 必须的 int16 范围限制
-        ref_dlc, ref_encoding = self.quantize_w16a16_reference(
-            clean_float_dlc, calibration_data_index_path,
-            output_dlc_name=f"{stem}_hybrid_w16a16_ref",
-        )
-        if ref_dlc is None or ref_encoding is None:
-            print("[QnnHybridQuantGen] Error: w16a16 reference quantization failed")
-            return None
-
-        print(f"[QnnHybridQuantGen] w16a16 reference calibration done: {ref_dlc}")
-        with open(str(ref_encoding)) as f:
-            return json.load(f)
-
-    def generate_hybrid_quantization_overrides(self, tmp_onnx_path:str, onnx_model_info:dict|None=None,
-                                               set_input_order:str='nhwc',
-                                               calibration_data_index_path=None) -> str|None:
-        """按目标区域生成 QAIRT 0.6.1 混合量化 overrides。
-
-        - w8a16 / 浮点：只注入激活的位宽/类型（scale/offset/bias/权重 per-channel 全部交给
-          qairt-quantizer 校准补齐，理由见类说明）；
-        - w16a16：先跑一遍全图 16/16 校准（带 --restrict_quantization_steps），再把目标 op 的
-          激活与权重（完整 per-channel、对称、offset=-2^15）编码一并注入，其余张量仍由全局
-          位宽量化补齐。
-
-        Returns:
-            str | None: overrides JSON 文件路径；失败返回 None。
-        """
         try:
             model = onnx.load_model(tmp_onnx_path)
+            activation_names = self._collect_target_tensors(model)
         except Exception as e:
-            print(f"[QnnHybridQuantGen] Error loading ONNX model for hybrid quantization: {e}")
-            return None
-
-        try:
-            middle, activation_names, weight_names = self._collect_target_tensors(model)
-        except ValueError as e:
             print(f"[QnnHybridQuantGen] Error: {e}")
             return None
 
         hq = self.hybrid_quantization
-        dtype = hq["dtype"]
-        act_bw = hq["act_bitwidth"]
-        act_schema = hq["act_quant_schema"]
-        use_w16 = dtype == 'int' and hq["weights_bitwidth"] == 16
+        encoding = {"bitwidth": hq['act_bitwidth'], "dtype": hq['dtype']}
 
-        ref_encodings = None
-        if use_w16:
-            ref_encodings = self._build_reference_16bit_encodings(
-                onnx_model_info, set_input_order, calibration_data_index_path, tmp_onnx_path)
-            if ref_encodings is None:
-                return None
-            ref_act = ref_encodings.get("activation_encodings", {})
-            ref_param = ref_encodings.get("param_encodings", {})
+        if hq['dtype'] == 'int' and hq['act_quant_schema'] is not None:
+            if hq['act_quant_schema'] == 'symmetric':
+                encoding['is_symmetric'] = "true"
 
-        activation_encodings = {}
-        param_encodings = {}
-        skipped = []
-
-        for name in activation_names:
-            if use_w16:
-                if name in ref_act:
-                    activation_encodings[name] = copy.deepcopy(ref_act[name])
-                    continue
-                skipped.append(name)
-            encoding = {"bitwidth": act_bw, "dtype": dtype}
-            # 仅当显式指定对称性(int 模式)才写 is_symmetric；float 模式无对称性概念
-            if dtype == 'int' and act_schema is not None:
-                if act_schema == 'symmetric':
-                    encoding["is_symmetric"] = "true"
-                else:
-                    encoding["is_symmetric"] = "false"
-            activation_encodings[name] = [encoding]
-
-        if use_w16:
-            # 权重必须用 16/16 校准里的完整 per-channel 编码（对称、带 offset），
-            # 只写位宽会被 converter 拒绝或静默降级成 per-tensor
-            for name in weight_names:
-                if name not in ref_param:
-                    skipped.append(name)
-                    continue
-                param_encodings[name] = copy.deepcopy(ref_param[name])
+            else:
+                encoding['is_symmetric'] = "false"
 
         overrides = {
             "version": "0.6.1",
-            "activation_encodings": activation_encodings,
-            "param_encodings": param_encodings,
+            "activation_encodings": {name: [dict(encoding)] for name in activation_names},
+            "param_encodings": {},
         }
 
-        overrides_path = Path(tmp_onnx_path).parent / "quantization_overrides.json"
-        with open(str(overrides_path), 'w') as f:
+        overrides_path = Path(tmp_onnx_path).with_name("quantization_overrides.json")
+        with open(overrides_path, 'w', encoding='utf-8') as f:
             json.dump(overrides, f, indent=4)
 
-        if use_w16:
-            mode = "w16a16 (activation + full per-channel weight encodings)"
-        else:
-            mode = "activation-only injection"
-        print(f"[QnnHybridQuantGen] Hybrid quantization overrides generated: {len(middle)} nodes, "
-              f"{len(activation_encodings)} activations, {len(param_encodings)} weights [{mode}] "
-              f"-> {overrides_path}")
-        if skipped:
-            print(f"[QnnHybridQuantGen] Warning: {len(skipped)} target tensors missing from the "
-                  f"16/16 reference encodings, kept at global bitwidth (first: {skipped[:3]})")
+        print(f"[QnnHybridQuantGen] Hybrid quantization overrides generated: {len(activation_names)} tensors.")
+
         return str(overrides_path)
 
 
 class QnnAimetConnector:
-    """AIMET 量化路径连接器，把 AIMET PTQ 接入 OnnxToQNN 转换流程。
-
-    由 OnnxToQNN.set_use_aimet() 创建。量化路径：AIMET 校准量化 ->
-    导出 QDQ ONNX -> qairt-converter 直接转量化 DLC（跳过 qairt-quantizer，
-    编码由 AIMET 决定，与 QNN calibration 解耦）-> context binary，
-    可选精度分析。OnnxToQNN.convert() 检测到 self.aimet_connector 后
-    委托其 convert() 执行。
+    """
+    AIMET 量化路径连接器
+    量化路径：AIMET 校准量化 -> 导出 QDQ ONNX -> qairt-converter 直接转量化 DLC（跳过 qairt-quantizer）
     """
 
-    def __init__(self, converter:'OnnxToQNN', config_file:str|None=None):
-        """创建连接器并保存 AIMET 量化配置。
-
-        Args:
-            converter: 父级 OnnxToQNN 实例。convert() 通过它回调
-                convert_onnx_model / write_config_file / generate_context_binary_model，
-                并读取校准数据、混合量化与精度分析器状态。
-            config_file: AIMET quantsim_config 路径或别名（'default'/'htp_v68'...）。
-                传 htp 版本时在此解析为对应内置配置的绝对路径；None 时由
-                AimetOnnxQuantizer 按 'default' 处理。
-        """
-
+    def __init__(self, converter:'OnnxToQNN', htp_arch_config:str|None=None):
         self.converter = converter
+        original_onnx_path = self.converter.model_path
+        dataset_path = self.converter.dataset_path
 
-        # 传入 htp 版本（如 'htp_v68'/'htp_v73'）时，在此加载对应版本的内置
-        # quantsim_config，得到其绝对路径。对称性等后续由 AimetOnnxQuantizer.
-        # _build_sim 基于该内置配置改写（defaults 级）后应用，绝不改动算子级配置。
-        if config_file is not None:
-            from onnx_aimet_quant import AimetQuantsimConfig
-            self.config_file = AimetQuantsimConfig.resolve_path(config_file)
-        else:
-            self.config_file = None
-        if self.config_file is not None:
-            print(f"[QnnAimetConnector] load quantsim_config: {self.config_file}")
-
-    def get_quantization_method(self, quant_method:str, bitwidth:str, param_quant_schema:str='symmetric', act_quant_schema:str='asymmetric', use_cle_algorithm:bool=False):
-        """设置 AIMET 量化方案、位宽与权重/激活对称性（convert() 前调用）。
-
-        Args:
-            quant_method: AIMET 方案（'min_max'/'tf_enhanced'/'percentile' 及别名）。
-            bitwidth: 全局位宽 'w<W>a<A>'，如 'w8a8'。
-            param_quant_schema: 权重对称性（'asymmetric'/'symmetric'/'unsignedsymmetric'）。
-                默认 'symmetric'。
-            act_quant_schema: 激活对称性（'asymmetric'/'symmetric'/'unsignedsymmetric'）。
-                默认 'asymmetric'。
-            use_cle_algorithm: 是否启用 Cross-Layer Equalization（CLE）。默认 False。
-        """
-        if param_quant_schema not in ['asymmetric', 'symmetric', 'unsignedsymmetric']:
-            raise ValueError('param_quant_schema must be one of asymmetric, symmetric, unsignedsymmetric')
-        
-        if act_quant_schema not in ['asymmetric', 'symmetric', 'unsignedsymmetric']:
-            raise ValueError('act_quant_schema must be one of asymmetric, symmetric, unsignedsymmetric')
-
-        self.quant_method = quant_method
-        self.bitwidth = bitwidth
-        self.param_quant_schema = param_quant_schema
-        self.act_quant_schema = act_quant_schema
-        self.use_cle_algorithm = use_cle_algorithm
-
-        print(f"[QnnAimetConnector] Enabled AIMET 2.x quantization path (scheme={self.quant_method}, {bitwidth}")
-
-    def current_hybrid_config(self) -> tuple:
-        """实时读取 converter.hybrid_quantizer 的混合量化配置（与调用顺序无关）。
-
-        Returns:
-            (hybrid_subgraphs, hybrid_bitwidth, hybrid_float_bitwidth)：
-            子图 [in, out] 对列表、子图位宽 'w<W>a<A>'、浮点保留位宽
-            （16/32 表示子图保持 FP16/FP32，None 表示按 bitwidth 量化）。
-            未设置混合量化时返回 (None, 'w8a16', None)。
-        """
-        hybrid_quantizer = self.converter.hybrid_quantizer
-        if hybrid_quantizer is None:
-            return None, "w8a16", None
-        
-        hq = hybrid_quantizer.hybrid_quantization
-        hybrid_subgraphs = hq["custom_hybrid"]
-        hybrid_bitwidth = f"w{hq['weights_bitwidth']}a{hq['act_bitwidth']}"
-
-        if hq["dtype"] == "float": 
-            return (hybrid_subgraphs, hybrid_bitwidth, hq["weights_bitwidth"]) # 浮点保留模式：w/a/b 同为 float 位宽
-        
-        return hybrid_subgraphs, hybrid_bitwidth, None
-
-    def convert(self, onnx_model_info:dict, mean_rgb:list, std_rgb:list, set_input_order:str):
-        """执行 AIMET 量化路径，由 OnnxToQNN.convert() 委托调用。
-
-        流程：AIMET 校准量化 -> 导出 QDQ ONNX（+ encodings）-> 按 graph.input
-        顺序重排 QDQ 输入链 -> qairt-converter 转量化 DLC -> 写 config ->
-        生成 context binary -> 可选精度分析（FP32 golden DLC vs 量化 DLC）。
-
-        Args:
-            onnx_model_info: ONNX 模型信息（get_onnx_model_info 产出，含 inputs 等）。
-            mean_rgb / std_rgb: 每个输入的 RGB 归一化参数（精度分析用）。
-            set_input_order: 输入布局，'nhwc'/'nchw'（校准 .raw 的布局解释）。
-        """
-        converter = self.converter
-        tmp_onnx_path = converter.tmp_onnx_path
-        qdq_model_path = converter.tmp_work_dir / f"{tmp_onnx_path.stem}_qdq.onnx"
-
-        # 1.
         from onnx_aimet_quant import AimetOnnxQuantizer
-        quantizer = AimetOnnxQuantizer(str(tmp_onnx_path), qdq_model_path, converter.dataset_path, self.config_file)
 
-        # 2.
-        quantizer.set_quantization_method(self.quant_method, self.bitwidth, self.param_quant_schema, self.act_quant_schema, self.use_cle_algorithm)
+        aimet_work_dir = self.converter.tmp_work_dir / "aimet_qdq"
+        self.quantizer = AimetOnnxQuantizer(str(original_onnx_path), None, dataset_path, htp_arch_config, aimet_work_dir)
 
-        # 混合量化实时读取 converter.hybrid_quantizer（兼容 do_hybrid_quantization
-        # 2.5
-        hybrid_subgraphs, hybrid_bitwidth, hybrid_float_bitwidth = self.current_hybrid_config()
-        if hybrid_subgraphs:
-            quantizer.do_hybrid_quantization(hybrid_subgraphs, hybrid_bitwidth, hybrid_float_bitwidth)
+    def current_hybrid_config(self) -> tuple[list[list[str]], str]:
+        hybrid_subgraphs = None
+        hybrid_bitwidth = "w8a16"
 
-        # 2.75
-        if converter.custom_calibration_data_path is not None:
-            quantizer.use_custom_calibration_data(converter.custom_calibration_data_path)
-        elif converter.dataset_path is None:
-            # AIMET 量化必须有真实校准数据：随机 dummy 无法反映真实激活分布，直接报错
-            raise ValueError("AIMET quantization requires calibration data: provide dataset_path or "
-                "call use_custom_calibration_data(path) before convert().")
-
-        # 3.
-        model_info = get_onnx_model_info(str(tmp_onnx_path))
-        input_shapes = [tuple(d for d in i['shape']) for i in model_info['inputs']]
-        mean = [[0] * input_shape[1] for input_shape in input_shapes]
-        std = [[1] * input_shape[1] for input_shape in input_shapes]
-
-        qdq_path, enc_path = quantizer.convert(mean, std, normalize_model=False, export_encodings=True)
-
-        converter.file_or_dir_to_clean.append(qdq_path)
-        converter.file_or_dir_to_clean.append(enc_path)
-
-        # AIMET 导出的 QDQ 输入消费链排列顺序可能与 graph.input 不一致（多输入模型常见），
-        # 会导致 qairt-converter 推导出的 DLC 输入顺序错位（运行时按 graph.input 顺序
-        # 喂数据时 NPU 输入错乱）。按 graph.input 顺序重排 QDQ 输入链后再转换。
-        # 3.5
-        self.reorder_qdq_input_chains_by_graph_order(qdq_path)
-
-        # 转换 QDQ ONNX -> 量化 DLC（AIMET 编码直接进入 DLC，无需 qairt-quantizer）
-        # is_quantized=True 时 convert_onnx_model 自动给 DLC 命名加 _quantized 后缀
-        # 4.
-        dlc_model_path = converter.convert_onnx_model(onnx_model_info, set_input_order, input_network_path=qdq_path, is_quantized=True)
-        if dlc_model_path is None:
-            exit(1)
-
-        # 5.
-        config_path = converter.write_config_file(dlc_model_path)
-
-        # 6.
-        converter.generate_context_binary_model(dlc_model_path, config_path)
-
-        # 7. 精度分析（可选）
-        if converter.accuracy_analyzer is not None and dlc_model_path is not None:
-            # 精度分析 golden：纯浮点 DLC
-            golden_dlc_path = converter.convert_onnx_model(onnx_model_info, set_input_order,
-                                                           input_network_path=str(tmp_onnx_path),
-                                                           output_dlc_name=f"{tmp_onnx_path.stem}_golden")
-
-            converter.accuracy_analyzer.set_model_info(onnx_model_info, set_input_order)
-            return_code = converter.accuracy_analyzer.accuracy_analysis(
-                golden_dlc_path=golden_dlc_path,
-                target_dlc_path=dlc_model_path,
-                mean_rgb=mean_rgb, std_rgb=std_rgb,
-            )
-
-            if return_code == 0:
-                print("[QnnAimetConnector] Accuracy analysis completed successfully.")
-            else:
-                print("[QnnAimetConnector] Accuracy analysis failed.")
+        converter_hybrid_quantizer = self.converter.hybrid_quantizer
+        if converter_hybrid_quantizer is not None:
+            hybrid_subgraphs = converter_hybrid_quantizer.hybrid_subgraphs
+            hybrid_bitwidth = converter_hybrid_quantizer.hybrid_bitwidth
+    
+        return hybrid_subgraphs, hybrid_bitwidth
 
     @staticmethod
     def reorder_qdq_input_chains_by_graph_order(qdq_model_path:str) -> str:
-        """按 graph.input 顺序重排 QDQ 输入消费链（原地保存，仅调节点顺序、不改数值）。
-
-        AIMET 导出的 QDQ 输入消费链排列顺序可能与 graph.input 不一致（多输入模型
-        常见），会导致 qairt-converter 推导出的 DLC 输入顺序错位（运行时按
-        graph.input 顺序喂数据时 NPU 输入错乱）。单输入模型直接跳过。
+        """
+        按 graph.input 顺序重排 QDQ 输入消费链（原地保存，仅调节点顺序、不改数值）。
 
         Args:
             qdq_model_path: QDQ ONNX 路径（原地重排保存）。
@@ -793,6 +410,39 @@ class QnnAimetConnector:
         onnx.save_model(model, qdq_model_path)
         print(f"[QnnAimetConnector] Reordered QDQ input chains to match graph input order: {real_inputs} (aggressive)")
         return qdq_model_path
+
+    def convert(self, mean_rgb:list, std_rgb:list, normalize_model:bool) -> tuple[dict, str, str]:
+        """
+        Args:
+            onnx_model_info: ONNX 模型信息（get_onnx_model_info 产出，含 inputs 等）。
+            mean_rgb / std_rgb: 每个输入的 RGB 归一化参数（精度分析用）。
+            set_input_order: 输入布局，'nhwc'/'nchw'（校准 .raw 的布局解释）。
+        """
+        converter = self.converter
+
+        # 混合量化实时读取 converter.hybrid_quantizer（兼容 do_hybrid_quantization
+        # 1.
+        hybrid_subgraphs, hybrid_bitwidth = self.current_hybrid_config()
+        if hybrid_subgraphs:
+            self.quantizer.do_hybrid_quantization(hybrid_subgraphs, hybrid_bitwidth)
+
+        # 2
+        if converter.custom_calibration_data_path is not None:
+            self.quantizer.use_custom_calibration_data(converter.custom_calibration_data_path)
+
+        # 3.
+        qdq_path, enc_path = self.quantizer.convert(mean_rgb, std_rgb, normalize_model, export_encodings=True)
+        modified_model_path = self.quantizer.modified_model_path
+        onnx_model_info = self.quantizer.onnx_model_info
+
+        converter.file_or_dir_to_clean.append(qdq_path)
+        converter.file_or_dir_to_clean.append(enc_path)
+
+        # 3.5
+        self.reorder_qdq_input_chains_by_graph_order(qdq_path)
+
+        return onnx_model_info, modified_model_path, qdq_path
+
 
 
 class OnnxToQNN:
@@ -975,7 +625,7 @@ class OnnxToQNN:
                 - Defaults to None.
         """
 
-        self.hybrid_quantizer = QnnHybridQuantGen(custom_hybrid, bitwidth, act_quant_schema, converter=self)
+        self.hybrid_quantizer = QnnHybridQuantGen(custom_hybrid, bitwidth, act_quant_schema)
 
     def set_use_aimet(self, quant_method:str='tf_enhanced', bitwidth:str="w8a8", param_quant_schema:str='symmetric', act_quant_schema:str='asymmetric',
                       use_cle_algorithm:bool=False):
@@ -1006,10 +656,10 @@ class OnnxToQNN:
         """
 
         dsp_arch = self.architecture_dict[self.target_platform]["dsp_arch"]
-        config_file = f"htp_{dsp_arch}"
+        htp_arch_config = f"htp_{dsp_arch}"
 
-        self.aimet_connector = QnnAimetConnector(self, config_file)
-        self.aimet_connector.get_quantization_method(quant_method, bitwidth, param_quant_schema, act_quant_schema, use_cle_algorithm)
+        self.aimet_connector = QnnAimetConnector(self, htp_arch_config)
+        self.aimet_connector.quantizer.set_quantization_method(quant_method, bitwidth, param_quant_schema, act_quant_schema, use_cle_algorithm)
 
     def set_do_accuracy_analysis(self, accuracy_analysis_picture_list:list[str]):
         """
@@ -1020,7 +670,7 @@ class OnnxToQNN:
                 - For models with multiple inputs, provide multiple image paths. Example: ['/home/xxx/1.jpg', '/home/xxx/2.jpg']
         """
         from accuracy_debugger import QnnAccuracyDebugger
-        self.accuracy_analyzer = QnnAccuracyDebugger(self.tmp_work_dir, self.tmp_onnx_path, accuracy_analysis_picture_list)
+        self.accuracy_analyzer = QnnAccuracyDebugger(self.tmp_work_dir, accuracy_analysis_picture_list)
 
         print(f"[OnnxToQNN] Accuracy analysis data list set as: {accuracy_analysis_picture_list}")
 
@@ -1054,72 +704,65 @@ class OnnxToQNN:
         self.tmp_work_dir.mkdir(exist_ok=True) # 确保模型工作目录存在
 
         # 3.
-        onnx_model_info, calib_mean, calib_std = self.modify_onnx_model(mean_rgb, std_rgb, normalize_model)
-        if onnx_model_info is None:
-            exit(1)
+        quantization_overrides_path = None
+        calibration_data_index_path = None
+        if self.aimet_connector is None:
+            onnx_model_info, calib_mean, calib_std = self.modify_onnx_model(mean_rgb, std_rgb, normalize_model)
+            input_onnx_path = self.tmp_onnx_path
 
-        # 4.1 AIMET 2.x 量化路径：AIMET 量化出 QDQ ONNX -> qairt-converter 转量化 DLC
-        if self.aimet_connector is not None:
-            self.aimet_connector.convert(onnx_model_info, mean_rgb, std_rgb, set_input_order)
-            return
+            # 4.1 混合量化 overrides
+            if self.hybrid_quantizer is not None:
+                self.hybrid_quantizer.check_bitwidth_compatibility()
+                quantization_overrides_path = self.hybrid_quantizer.generate_hybrid_quantization_overrides(self.tmp_onnx_path)
+
+            # 4.2 校准数据
+            if self.custom_calibration_data_path is None:
+                calibration_data_index_path = self.generate_calibration_data(onnx_model_info, calib_mean, calib_std, set_input_order)
+            else:
+                calibration_data_index_path = self.custom_calibration_data_path
+
+        else:
+            # AIMET 2.x 量化路径：AIMET 量化出 QDQ ONNX
+            onnx_model_info, tmp_onnx_path, qdq_path = self.aimet_connector.convert(mean_rgb, std_rgb, normalize_model)
+            self.tmp_onnx_path = Path(tmp_onnx_path)
+            input_onnx_path = qdq_path
 
         print(f"[OnnxToQNN] Model info: {onnx_model_info}")
 
-        # 4.2 校准数据：混合量化的 w16a16 需要先用它跑一遍目标精度校准，故提前到转换之前
-        if self.custom_calibration_data_path is None:
-            calibration_data_index_path = self.generate_calibration_data(onnx_model_info, calib_mean, calib_std, set_input_order)
-        else:
-            calibration_data_index_path = self.custom_calibration_data_path
-
-        # 4.3 混合量化 overrides：w16a16 时 hybrid_quantizer 内部会先跑一遍全图 16/16 校准
-        if self.hybrid_quantizer is not None:
-            quantization_overrides_path = self.hybrid_quantizer.generate_hybrid_quantization_overrides(
-                self.tmp_onnx_path, onnx_model_info, set_input_order, calibration_data_index_path)
-        else:
-            quantization_overrides_path = None
-
         # 5.
-        dlc_model_path = self.convert_onnx_model(onnx_model_info, set_input_order, quantization_overrides_path)
+        dlc_model_path = self.convert_onnx_model(input_onnx_path, onnx_model_info, set_input_order, quantization_overrides_path)
         if dlc_model_path is None:
             exit(1)
 
-        # 6. (校准数据已在 4.2 生成)
-
-        # 7. 量化：区分「未请求量化」与「请求了量化但校准数据生成失败」
-        if calibration_data_index_path is not None:
+        # 6. 量化
+        if calibration_data_index_path is not None: # and self.aimet_connector is None
             quantized_dlc_model_path = self.quantize_model(dlc_model_path, calibration_data_index_path)
-        elif self.dataset_path is None and self.custom_calibration_data_path is None:
-            # 未提供校准数据集：跳过量化，直接输出未量化 DLC
-            print("[OnnxToQNN] No calibration data provided, skipping quantization, outputting unquantized DLC.")
-            quantized_dlc_model_path = dlc_model_path
-        else:
-            # 提供了数据集但校准数据生成失败，禁止静默回退到未量化模型
-            print("[OnnxToQNN] Error: calibration data generation failed, cannot quantize, aborting conversion.")
-            exit(1)
 
-        if quantized_dlc_model_path is None:
-            exit(1)
+        else:
+            print("[OnnxToQNN] No calibration data provided, skipping quantization.")
+            quantized_dlc_model_path = dlc_model_path
+
+
+        # 7.
+        config_path = self.write_config_file(quantized_dlc_model_path)
 
         # 8.
-        config_path = self.write_config_file(dlc_model_path)
-
-        # 9.
         ret = self.generate_context_binary_model(quantized_dlc_model_path, config_path)
         if not ret:
             exit(1)
 
-        # 10. accuracy_analyze
+        # 9. accuracy_analyze
         if self.accuracy_analyzer is not None and quantized_dlc_model_path is not None:
-            if self.hybrid_quantizer is None:
+            if self.hybrid_quantizer is None and self.aimet_connector is None:
                 golden_dlc_path = dlc_model_path
             else:
                 # 混合量化时，精度分析的 golden 参考必须使用纯浮点 DLC：
-                golden_dlc_path = self.convert_onnx_model(onnx_model_info, set_input_order, None, output_dlc_name=f"{self.tmp_onnx_path.stem}_golden")
+                golden_dlc_path = self.convert_onnx_model(self.tmp_onnx_path, onnx_model_info, set_input_order, output_dlc_name=f"{self.tmp_onnx_path.stem}_golden")
 
             quantized_dlc_model_path = Path(quantized_dlc_model_path)
 
             # QAIRTAccuracyDebugger：直接用两个 DLC（FP32 golden + 量化 target）对比
-            self.accuracy_analyzer.set_model_info(onnx_model_info, set_input_order)
+            self.accuracy_analyzer.set_model_info(self.tmp_onnx_path, onnx_model_info, set_input_order)
             
             return_code = self.accuracy_analyzer.accuracy_analysis(
                 golden_dlc_path=golden_dlc_path,
@@ -1247,7 +890,7 @@ class OnnxToQNN:
 
         return onnx_model_info, calibration_mean, calibration_std
 
-    def convert_onnx_model(self, onnx_model_info:dict, set_input_order:str, quant_overrides_path:str|None=None, output_dlc_name:str|None=None, input_network_path:str|None=None, is_quantized:bool=False) -> str|None:
+    def convert_onnx_model(self, onnx_path:str, onnx_model_info:dict, set_input_order:str, quant_overrides_path:str|None=None, output_dlc_name:str|None=None) -> str|None:
         """
         Args:
             onnx_model_info (dict): 模型输入输出信息。
@@ -1261,17 +904,13 @@ class OnnxToQNN:
         """
 
         # input_network
-        if input_network_path is None:
-            input_network_path = str(self.tmp_onnx_path)
+        input_network_path = str(onnx_path)
 
         # output_path
-        if output_dlc_name is None and is_quantized:
-            output_dlc_name = f"{self.tmp_onnx_path.stem}_quantized"
-
         if output_dlc_name is not None:
-            output_dlc_path = self.tmp_onnx_path.parent / f"{output_dlc_name}.dlc"
+            output_dlc_path = self.tmp_work_dir / f"{output_dlc_name}.dlc"
         else:
-            output_dlc_path = self.tmp_onnx_path.with_suffix('.dlc')
+            output_dlc_path = self.tmp_work_dir / f"{Path(input_network_path).stem}.dlc"
 
         # desired_input
         layout_args = ""
@@ -1286,7 +925,7 @@ class OnnxToQNN:
         
         # quantization
         quant_args = ""
-        if not is_quantized and not self.dataset_path and not self.custom_calibration_data_path:
+        if not self.dataset_path and not self.custom_calibration_data_path:
             quant_args += " --float_bitwidth 16"
 
         if quant_overrides_path:
@@ -1373,10 +1012,8 @@ class OnnxToQNN:
             return None
 
     def write_config_file(self, dlc_model_path:str) -> str:
-        dlc_model_file = Path(str(dlc_model_path))
-
-        config_backend_path = str(dlc_model_file.parent / "config_backend.json")
-        config_file_path = str(dlc_model_file.parent / "config_file.json")
+        config_backend_path = str(self.tmp_work_dir / "config_backend.json")
+        config_file_path = str(self.tmp_work_dir / "config_file.json")
 
         architecture_config = self.architecture_dict[self.target_platform]
         graph_name = Path(dlc_model_path).stem
@@ -1445,35 +1082,3 @@ class OnnxToQNN:
             print("[OnnxToQNN] Error during context binary generation.")
             return False
 
-
-
-if __name__ == "__main__":
-    onnx_path = './yolo11s.onnx'
-    qnn_model_path = './yolo11s.bin'
-    dataset_path = './datasets/datasets_face.txt'
-    
-    mean_rgb = [[0, 0, 0]]
-    std_rgb = [[255, 255, 255]]
-
-    onnx_to_qnn = OnnxToQNN(onnx_path, qnn_model_path, dataset_path)
-    onnx_to_qnn.set_quantization_method(param_quant_method='percentile', act_quant_method='entropy', bitwidth='w8a8', bias_bitwidth=8)
-
-    # 可选: 混合量化 —— 与 onnx_to_rknn.py 的 do_hybrid_quantization 一致,
-    # 通过子图输入/输出张量指定区域(自动识别两者之间的节点), 可指定多个子图,
-    # 子图之外仍按全局 w8a8 量化。张量名可以是节点名(自动取该节点输出张量)。
-    # 生成 QAIRT 0.6.1 quantization_overrides: w8a16/浮点只注入激活(其余由校准补齐),
-    # w16a16 额外注入 16/16 参考校准得到的完整 per-channel 权重编码。
-    # 1) 整数混合量化: 区域 w8a16 (权重8bit, 激活16bit), 全局默认 w8a8
-    # onnx_to_qnn.do_hybrid_quantization([['/model.0/conv/Conv', '/model.10/conv/Conv']], bitwidth='w8a16')
-    # 2) 整数混合量化 + 指定激活对称性(写 is_symmetric)
-    # onnx_to_qnn.do_hybrid_quantization([['/model.0/conv/Conv', '/model.10/conv/Conv']], bitwidth='w8a16',
-    #                                     act_quant_schema='asymmetric')
-    # 3) 浮点保留: 区域保持 FP16
-    # onnx_to_qnn.do_hybrid_quantization([['/model.0/conv/Conv', '/model.10/conv/Conv']], float_bitwidth=16)
-    # 4) 多个子图: 区域 w16a16 (需 dsp_arch >= v73)
-    # onnx_to_qnn.do_hybrid_quantization([['in1', 'out1'], ['in2', 'out2']], bitwidth='w16a16',
-    #                                     act_quant_schema='asymmetric')
-
-    onnx_to_qnn.convert(mean_rgb, std_rgb)
-
-    onnx_to_qnn.clean()

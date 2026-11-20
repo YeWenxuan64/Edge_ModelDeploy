@@ -173,11 +173,11 @@ class QnnAccuracyDebugger:
     # WoA 上推理侧（net-run / ctx-gen）用的 SDK 子目录；转换侧仍是 x86 工具
     WIN_ARM64_ARCH = 'aarch64-windows-msvc'
 
-    def __init__(self, tmp_dir:str, onnx_path:str, debugger_picture_list:list):
+    def __init__(self, tmp_dir:str, debugger_picture_list:list):
         self.tmp_dir = Path(tmp_dir).resolve()
         self.tmp_dir.mkdir(parents=True, exist_ok=True)
         self.working_dir = self.tmp_dir / 'qnn_accuracy_analysis'
-        self.onnx_path = Path(onnx_path).resolve()
+        
         self.debugger_picture_list = [Path(p).resolve() for p in debugger_picture_list if Path(p).exists()]
         self.accuracy_csv_path = self.working_dir / 'qnn_accuracy_analysis_layers.csv'
         
@@ -203,8 +203,9 @@ class QnnAccuracyDebugger:
     # 模型信息 / 通用工具
     # ------------------------------------------------------------------
 
-    def set_model_info(self, onnx_info:dict, set_input_order:str='nhwc'):
+    def set_model_info(self, onnx_path:str, onnx_info:dict, set_input_order:str='nhwc'):
         """设置模型输入/输出信息（prepare_input_data 需要 inputs 的名称与形状）。"""
+        self.onnx_path = Path(onnx_path).resolve()
         self.onnx_info = onnx_info or {}
         self.set_input_order = set_input_order
 
