@@ -44,7 +44,7 @@ from aimet_onnx.utils import duplicate_shared_initializers
 
 current_dir = Path(__file__).parent.resolve()
 sys.path.append(str(current_dir))
-from utils import sanitize_name, parse_bitwidth, clean_files_or_dirs
+from utils import sanitize_name, parse_bitwidth, clean_files_or_dirs, decide_calibration_norm
 from utils import get_onnx_model_info, find_hybrid_subgraph_nodes, normalize_onnx_model
 from dataset_preprocess import DatasetPreparator
 
@@ -266,22 +266,34 @@ class AimetOnnxQuantizer:
         - 精度分析：set_do_accuracy_analysis()，convert() 内生成 FP32 vs QDQ 逐层报告。
     """
 
-    def __init__(self, model_path:str, quantized_model_path:str|None, dataset_path:str|None=None, config_file:str|None=None, tmp_work_dir:str|None=None):
+    def __init__(self, model_path:str, quantized_model_path:str, dataset_path:str, config_file:str="default", tmp_work_dir:str|None=None):
         """
-        创建量化器，保存模型路径、校准数据与 quantsim_config 配置。
+        Initialize the AIMET ONNX to QDQ-ONNX quantizer.
 
         Args:
-            model_path: 输入 ONNX 路径（FP32） str
-            quantized_model_path: QDQ ONNX 输出路径；None 时默认
-                {model_path 同目录}/<stem>_qdq.onnx str|None
-            dataset_path: 校准图片列表 txt（每行一个样本，多输入空格分隔）；
-                None（默认）时改用自定义校准集（use_custom_calibration_data） str|None
-            config_file: AIMET quantsim_config 路径或别名（'default'/'htp_v73'...）；
-                None 时用 'default' str|None
+            model_path (str): Path to the input ONNX model file that needs to be converted.
+
+            quantized_model_path (str): Path where the quantized QDQ-ONNX model file will be saved.
+
+            dataset_path (str): Path to a text file containing the custom calibration dataset.
+                - Each line in the text file should represent a path to a image or .npy file.
+                - If the model has multiple inputs, the paths in each row should be separated by spaces.
+                
+                - The .npy calibration data must be preprocessed to match the original onnx model's input dimensions and format.
+                - The data must be saved in .npy format using np.save().
+                
+            config_file: AIMET quantsim_config path or alias, e.g. "default"/"htp_v68"/"htp_v73".
+                - CONFIG_DIR:Path = Path(aimet_onnx.__file__).resolve().parent / 'common' / 'quantsim_config'
+                - Default is "default".
         """
 
         self.model_path = Path(model_path).resolve()
+        self.quantized_model_path = Path(quantized_model_path).resolve()
+        self.dataset_path = dataset_path
+        self.config_file = config_file
+
         sanitize_model_name = sanitize_name(self.model_path.stem)
+        self.modified_model_path = self.tmp_work_dir / f"{sanitize_model_name}.onnx"
 
         # 临时工作目录
         if tmp_work_dir is None:
@@ -290,21 +302,6 @@ class AimetOnnxQuantizer:
         else:
             self.tmp_work_dir = Path(tmp_work_dir).resolve()
         
-        self.modified_model_path = self.tmp_work_dir / f"{sanitize_model_name}.onnx"
-
-        if quantized_model_path is not None:
-            self.quantized_model_path = Path(quantized_model_path).resolve()
-
-        else:
-            self.quantized_model_path = self.tmp_work_dir / f"{sanitize_model_name}_qdq.onnx"
-
-        # dataset_path 可为 None：此时默认走自定义校准集（use_custom_calibration_data）
-        self.dataset_path = dataset_path
-        if self.dataset_path is not None:
-            self.dataset_path = Path(dataset_path).resolve()
-
-        self.custom_calibration_data_path:Path|None = None
-
         self.accuracy_analyzer = None
         self.file_or_dir_to_clean:list = []
         self.file_or_dir_to_clean.append(self.tmp_work_dir)
@@ -312,7 +309,6 @@ class AimetOnnxQuantizer:
 
         # 位宽 / 偏置位宽由 set_quantization_method 设置（默认 w8a8）
         self.set_quantization_method()
-        self.config_file = config_file
 
         # 子图混合量化配置（[input_tensor, output_tensor] 列表 + 位宽）
         self.hybrid_subgraphs:list|None = None
@@ -389,28 +385,6 @@ class AimetOnnxQuantizer:
 
         print(f"[AIMET] Accuracy analysis data list set as: {accuracy_analysis_picture_list}")
 
-    def use_custom_calibration_data(self, custom_calibration_data_path:str):
-        """
-        Args:
-            custom_calibration_data_path (str | None): Path to a text file containing the custom calibration dataset.
-                - Each line in the text file should represent a path to a .npy file.
-                - If the model has multiple inputs, the paths should be separated by spaces.
-
-                - The calibration data must be preprocessed to match the model's input dimensions, format, and data type.
-                - The data must be saved in .npy format using np.save().
-
-                - Example: If the model input is float32 data with shape [1, 3, 224, 224],
-                the images must be preprocessed to match this shape and data type before being saved to .npy format.
-                ```
-                resized_image = cv2.resize(image, (224, 224))
-                transposed_image = np.transpose(resized_image, (2, 0, 1))
-                batched_image = np.expand_dims(transposed_image, axis=0)
-                np.save('image.npy', np.float32(batched_image))
-                ```
-        """
-
-        self.custom_calibration_data_path = Path(custom_calibration_data_path).resolve()
-
     def do_hybrid_quantization(self, custom_hybrid:list[list[str]], bitwidth:str="w8a16"):
         """
         Args:
@@ -453,44 +427,40 @@ class AimetOnnxQuantizer:
 
     def convert(self, mean_rgb:list[list[int|float]]=[[0, 0, 0]], std_rgb:list[list[int|float]]=[[1, 1, 1]], normalize_model:bool=True, export_encodings:bool=False) -> tuple[str, str|None]:
         """
-        一站式量化：校准 -> AIMET 量化 -> 导出 QDQ ONNX + encodings（可选精度分析）。
-
-        归一化策略二选一（与 OnnxToQNN 一致）：
-            normalize_model=True（默认）：把归一化烘焙进模型（1x1 Conv），
-                校准输入保持原始 0-255 像素；
-            normalize_model=False：不烘焙模型，(x-mean)/std 在校准/验证输入上应用。
-
         Args:
-            mean_rgb: 每个输入的 RGB 均值，默认 [[0,0,0]]（不归一化） list[list[int|float]]
-            std_rgb: 每个输入的 RGB 标准差，默认 [[1,1,1]]（不归一化） list[list[int|float]]
-            normalize_model: 见上，默认 True bool
-            export_encodings: True 输出 encodings 到 QDQ 同目录（正式保留）；
-                False（默认）输出到 work_dir 临时目录（clean() 删除） bool
+            mean_rgb (list[list[int | float,]], optional): Mean values for RGB channels normalization.
+                - Each inner list contains 3 values (R, G, B) representing the mean for each channel in one input.
+                - If multiple inputs are provided, For example, [[123, 116, 103], [123, 116, 103]]
+                - Defaults to [[0, 0, 0]] (no mean normalization).
+                
+            std_rgb (list[list[int | float,]], optional): Standard deviation values for RGB channels normalization.
+                - Each inner list should contain 3 values (R, G, B) representing the standard deviation for each channel in one input.
+                - Similar to mean_rgb, can provide multiple lists for multiple inputs.
+                - Defaults to [[1, 1, 1]] (no standard deviation normalization).
+
+            normalize_model (bool, optional): Whether to bake normalization into the model (1x1 Conv).
+                - Defaults is True.
+
+            export_encodings (bool, optional): Whether to export encodings to the QDQ-ONNX's directory.
+                - Defaults is False.
 
         Returns:
-            qdq_path: QDQ ONNX 输出路径 str
-            enc_path: encodings JSON 路径，不导出时为 None str|None
+            qdq_path (str): Path to the QDQ-ONNX model.
+            enc_path (str|None): Path to the encodings JSON file, None if not exported.
         """
 
         self.tmp_work_dir.mkdir(parents=True, exist_ok=True)
 
         # 1. load model # 2. get model info # 3. normalize_model
-        model, calibration_mean, calibration_std = self.modify_onnx_model(mean_rgb, std_rgb, normalize_model)
+        model = self.modify_onnx_model(mean_rgb, std_rgb, normalize_model)
+        self.onnx_model_info = get_onnx_model_info(model)
+        print(f"[AIMET] Model info: {self.onnx_model_info}")
         
         # 4. prepare calibration dataset
-        if self.custom_calibration_data_path is not None:
-            calibration_datasets = str(self.custom_calibration_data_path)
-
-        elif self.dataset_path is not None:
-            calibration_datasets = str(self.dataset_path)
-
-        else:
-            raise ValueError(
-                "No calibration data provided: set dataset_path or call "
-                "use_custom_calibration_data(...) before convert().")
-
-        dataset_preparator = DatasetPreparator(calibration_datasets, self.onnx_model_info, image_tensor_order="nchw")
-        calib_iterator = dataset_preparator.datasets_to_iterator(calibration_mean, calibration_std)
+        dataset_preparator = DatasetPreparator(self.dataset_path, self.onnx_model_info)
+        dataset_preparator.set_tensor_order(original_npy_order="nchw", target_tensor_order="nchw")
+        calib_mean, calib_std = decide_calibration_norm(self.onnx_model_info, mean_rgb, std_rgb, normalize_model)
+        calib_iterator = dataset_preparator.datasets_to_iterator(calib_mean, calib_std)
 
         # 5. AIMET 2.x 量化（使用 normalize_model 处理后的模型）
         self.quantize(model=model, calibration_data=calib_iterator)
@@ -517,13 +487,10 @@ class AimetOnnxQuantizer:
 
         # 7) 可选精度分析：FP32 golden vs QDQ 的逐层报告
         if self.accuracy_analyzer is not None:
-            try:
-                self.accuracy_analyzer.accuracy_analysis(
-                    golden_mean=calibration_mean, golden_std=calibration_std, # golden 模型是插入了归一化节点的
-                    quant_mean=calibration_mean, quant_std=calibration_std,
-                )
-            except Exception as exc:
-                print(f"[AIMET] accuracy analysis failed: {type(exc).__name__}: {exc}")
+            self.accuracy_analyzer.accuracy_analysis(
+                golden_mean=calib_mean, golden_std=calib_std, # golden 模型是插入了归一化节点的, 所以不用原来的 mean_rgb, std_rgb
+                quant_mean=calib_mean, quant_std=calib_std
+            )
 
         return qdq_path, enc_path
 
@@ -538,7 +505,7 @@ class AimetOnnxQuantizer:
             self.accuracy_analyzer.clean()
 
 
-    def modify_onnx_model(self, mean_rgb:list[list[int|float,]], std_rgb:list[list[int|float,]], normalize_model:bool) -> tuple[onnx.ModelProto, list, list]:
+    def modify_onnx_model(self, mean_rgb:list[list[int|float,]], std_rgb:list[list[int|float,]], normalize_model:bool) -> onnx.ModelProto:
         model = onnx.load_model(str(self.model_path))
         original_info = summarize_model(model, self.model_path.stem)
 
@@ -548,21 +515,8 @@ class AimetOnnxQuantizer:
         onnx.checker.check_model(model, full_check=True)
         print(f"[AIMET] onnx opset set to 18")
 
-
-        self.onnx_model_info = get_onnx_model_info(model)
-        input_shapes = [tuple(d for d in i['shape']) for i in self.onnx_model_info['inputs']]
-        print(f"[AIMET] Model info: {self.onnx_model_info}")
-
         if normalize_model:
-            # 通过共享的 utils.normalize_onnx_model 把归一化烘焙进模型（1x1 Conv；mean=0/std=1 时内部自动跳过），校准输入保持原始 0-255 像素
             model = normalize_onnx_model(model, mean_rgb, std_rgb)
-            calibration_mean = [[0] * input_shape[1] for input_shape in input_shapes]
-            calibration_std = [[1] * input_shape[1] for input_shape in input_shapes]
-
-        else: 
-            # normalize_model=False：不烘焙模型，归一化 (x - mean) / std 改在校准/验证输入上应用
-            calibration_mean = mean_rgb
-            calibration_std = std_rgb
 
         # 共享 initializer 会使 to_onnx_qdq 推导 int32 bias scale 失败，先按消费节点复制副本
         duplicated = duplicate_shared_initializers(model.graph)
@@ -582,7 +536,7 @@ class AimetOnnxQuantizer:
         self.file_or_dir_to_clean.append(self.modified_model_path)
         print(f"[AIMET] Simplified model saved: {str(self.modified_model_path)}")
 
-        return model, calibration_mean, calibration_std
+        return model
 
     def _build_quantsim_config(self, out_path:str|Path) -> str:
         """

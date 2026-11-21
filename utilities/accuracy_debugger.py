@@ -20,8 +20,8 @@ current_dir = Path(__file__).parent.resolve()
 sys.path.append(str(current_dir))
 
 from utils import clean_files_or_dirs, run_command, MultThreadExetutor
-from accuracy_analysis_utils import save_layer_accuracy_csv, load_layer_accuracy_csv
-from accuracy_analysis_utils import build_onnx_tensor_graph
+from dataset_preprocess import DatasetPreparator
+from accuracy_analysis_utils import build_onnx_tensor_graph, save_layer_accuracy_csv, load_layer_accuracy_csv
 from draw_accuracy_analysis import plot_accuracy_summary, AccuracyGraph
 
 
@@ -193,7 +193,7 @@ class QnnAccuracyDebugger:
         self.native_net_run: bool = False   # 推理侧是否已切原生 ARM64
         self.native_htp_config: Path | None = None   # 实测宿主 DSP 架构，不沿用部署目标 SoC
 
-        self.onnx_info: dict = {}
+        self.onnx_model_info: dict = {}
         self.set_input_order:str = 'nhwc'
         self.exe_qairt_converter:str|None = None
         self.target_dlc_path: str | None = None   # 量化 DLC（画 DLC 视角网络图时反射候选）
@@ -206,55 +206,28 @@ class QnnAccuracyDebugger:
     def set_model_info(self, onnx_path:str, onnx_info:dict, set_input_order:str='nhwc'):
         """设置模型输入/输出信息（prepare_input_data 需要 inputs 的名称与形状）。"""
         self.onnx_path = Path(onnx_path).resolve()
-        self.onnx_info = onnx_info or {}
+        self.onnx_model_info = onnx_info
         self.set_input_order = set_input_order
 
-    def prepare_input_data(self, mean_rgb: list = [[0, 0, 0]], std_rgb: list = [[1, 1, 1]]) -> str:
+    def prepare_input_data(self, calib_mean:list, calib_std:list) -> str:
         """根据 debugger_picture_list 与 ONNX 输入信息生成输入 raw 与 input_list。
 
         返回 input_list 文件路径（qnn-net-run 格式：每行一个样本，多输入用空格分隔）。
         """
         analysis_input_dir = self.working_dir / 'analysis_inputs'
         analysis_input_dir.mkdir(exist_ok=True)
+        index_txt_path = self.working_dir / 'input_list.txt'
 
-        input_infos = self.onnx_info.get('inputs')
-        input_tensor_path_list: list[str] = []
+        dataset_lists = []
+        dataset_lists.append(self.debugger_picture_list)
 
-        for i, input_info in enumerate(input_infos):
-            mean_value = mean_rgb[i % len(mean_rgb)]
-            std_value = std_rgb[i % len(std_rgb)]
-            image_path = self.debugger_picture_list[i % len(self.debugger_picture_list)]
+        dataset_preparator = DatasetPreparator(dataset_lists, self.onnx_model_info)
+        dataset_preparator.set_tensor_order(original_npy_order="nchw", target_tensor_order=self.set_input_order)
+        dataset_preparator.save_datasets(analysis_input_dir, index_txt_path, calib_mean, calib_std, data_format=".raw")
 
-            input_name = input_info['name']
-            input_shape = input_info['shape']  # nchw
-            channels, height, width = input_shape[1], input_shape[2], input_shape[3]
+        print(f"[QAIRTAccuracyDebugger] input_list: {index_txt_path}")
 
-            if image_path.suffix == '.npy':
-                image_float = np.load(str(image_path))
-            elif image_path.suffix == '.raw':
-                image_float = np.fromfile(str(image_path), dtype=np.float32)
-            else:
-                image = cv2.imread(str(image_path))
-                image_rgb = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
-                image_resized = cv2.resize(image_rgb, (width, height))
-                image_float = image_resized.astype(np.float32)
-                if channels != 3:
-                    image_float = cv2.cvtColor(image_float, cv2.COLOR_RGB2GRAY)
-                    image_float = np.tile(image_float, (1, 1, channels))[:, :, :channels]
-                image_float = np.expand_dims(image_float, axis=0)
-                if self.set_input_order == 'nchw':
-                    image_float = np.transpose(image_float, (0, 3, 1, 2))
-
-            input_tensor_path = str(analysis_input_dir / f'{input_name}.raw')
-            image_float.tofile(input_tensor_path)
-            print(f"[QAIRTAccuracyDebugger] input {input_name}: {image_float.shape} -> {input_tensor_path}")
-            input_tensor_path_list.append(input_tensor_path)
-
-        input_list = self.working_dir / 'input_list.txt'
-        with open(input_list, 'w') as f:
-            f.write(' '.join(input_tensor_path_list) + '\n')
-        print(f"[QAIRTAccuracyDebugger] input_list: {input_list}")
-        return str(input_list)
+        return str(index_txt_path)
 
 
     def _prepare_native_net_run(self):

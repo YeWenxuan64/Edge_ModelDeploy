@@ -152,7 +152,8 @@ MODEL_PATH = str(current_dir / 'models_convert/onnx/yourmodel.onnx')
 # 导出路径
 QNN_MODEL = str(current_dir / 'models_convert/qnn/yourmodel_i8.bin')
 
-# 量化校准数据集路径（可选）
+# 量化校准数据集路径（可选）：索引 txt，每行一个图片路径或 .npy 文件路径（多输入时一行空格分隔多个路径）
+# .npy 文件须与原始 ONNX 模型的输入维度、布局一致（float32，np.save 保存）；图片文件由工具链自动完成预处理
 DATASET = str(parent_dir / 'datasets/datasets.txt')
 
 TARGET_PLATFORM = 'qcs6490'
@@ -176,7 +177,9 @@ converter.set_quantization_method(
     use_cle_algorithm=False          # 是否启用跨层均衡（CLE）
 )
 
-# 可选：使用自定义校准数据（.raw 格式）
+# 可选：自定义校准数据（预处理好的 .raw 张量索引，直接注入 qairt-quantizer，不再经工具链二次处理）
+# 索引 txt 每行一个 .raw 文件，须已按目标 QNN 模型的输入形状预处理为 float32（多输入时一行空格分隔多个路径）；
+# 预处理须与模型推理预处理完全一致（resize / 颜色顺序 / 布局 / dtype / 归一化）
 # converter.use_custom_calibration_data(
 #     custom_calibration_data_path='path/to/calibration_data.txt'
 # )
@@ -188,18 +191,16 @@ converter.set_quantization_method(
 #    e.g. 全局 w8a8、区域内 w8a16（权重 8bit，激活 16bit）
 # converter.do_hybrid_quantization(
 #     custom_hybrid=[['子图输入张量名', '子图输出张量名']],  # [[X, X]] 表示只选该节点
-#     bitwidth='w8a16',     # 区域精度: 'w8a8' / 'w8a16' / 'w16a16'（后者需 dsp>=v73）
+#     bitwidth='w8a16',     # 区域精度: 'w8a8' / 'w8a16'
 #     act_quant_schema=None, # 注入激活的对称性 'asymmetric'/'symmetric'（None = 不写 is_symmetric）
 # )
-# 2) 浮点保留：指定区域内保持 FP16 / FP32 浮点精度（此时忽略 bitwidth）
+# 2) 浮点保留：指定区域内保持 FP16 / FP32 浮点精度
 # converter.do_hybrid_quantization(
 #     custom_hybrid=[['子图输入张量名', '子图输出张量名']],
-#     float_bitwidth=16     # 16 = FP16 / 32 = FP32
+#     bitwidth='f16'        # 'f16' = FP16 / 'f32' = FP32
 # )
 # 注：custom_hybrid 支持同时指定多个子图；边界可以是张量名，也可以是节点名（自动取该节点的输出张量）
-# 注：w8a16 / 浮点只需校准数据集；w16a16 会用同一份校准数据先跑一遍全图 16/16 参考校准，
-#     详见 [3.4 混合量化](#34-混合量化)
-# 注：区域位宽只支持 w8a8 / w8a16 / w16a16 —— 16bit 权重必须配 16bit 激活，w16a8 直接报错
+# 注：区域位宽目前支持 w8a8 / w8a16（整数）或 f16 / f32（浮点保留）；子图 w16a16（16bit 权重）暂不支持
 # 注：Concat / Transpose / Reshape / Split 等要求「输入输出编码一致」的算子按「生产链闭合」升级：
 #     只有该算子所有由节点产生的输入都已进入区域时才会升级，否则整链被按最小位宽拉齐
 
@@ -240,8 +241,8 @@ from utilities.onnx_aimet_quant import AimetOnnxQuantizer
 
 quantizer = AimetOnnxQuantizer(
     model_path='models/yourmodel.onnx',             # 输入 FP32 ONNX
-    quantized_model_path='models/yourmodel_q.onnx', # 输出 QDQ ONNX（None 默认同目录 *_qdq.onnx）
-    dataset_path='datasets/datasets.txt',           # 校准图片列表 txt；为 None 时改用 use_custom_calibration_data
+    quantized_model_path='models/yourmodel_q.onnx', # 输出 QDQ ONNX 路径（必填）
+    dataset_path='datasets/datasets.txt',           # 校准数据集索引 txt（必填）：每行一个图片路径或 .npy 文件路径（多输入时一行空格分隔）
     config_file=None,                               # AIMET quantsim_config 路径或别名（'default'/'htp_v68'...）
 )
 
@@ -256,13 +257,7 @@ quantizer.set_quantization_method(
 # 可选：子图混合精度（子图内更高精度，其余按全局位宽）
 # quantizer.do_hybrid_quantization(
 #     custom_hybrid=[['子图输入张量名', '子图输出张量名']],
-#     bitwidth='w8a16',              # 子图内位宽
-#     float_bitwidth=None,           # 16/32 = 子图保持 FP16/FP32
-# )
-# 可选：自定义校准数据（.raw / .npy 张量数据集），代替图片数据集
-# quantizer.use_custom_calibration_data(
-#     custom_calibration_data_path='path/to/calibration_data.txt',
-#     dataset_tensor_order='nhwc',       # 张量布局 'nhwc' / 'nchw'
+#     bitwidth='w8a16',              # 子图内位宽: 'w8a16' 或 'f16' / 'f32'（浮点保留）
 # )
 # 可选：精度分析（生成 FP32 vs QDQ 逐层报告）
 # quantizer.set_do_accuracy_analysis(['img1.jpg'])
@@ -287,7 +282,7 @@ qdq_path, enc_path = quantizer.convert(
 | `param_quant_schema` / `act_quant_schema` | 权重 / 激活对称性：`asymmetric` / `symmetric` / `unsignedsymmetric`（权重/bias 经 quantsim_config 配置表应用，激活可独立设符号） |
 | `use_cle_algorithm` | 是否启用 Cross-Layer Equalization（含 HighBiasFold 偏置修正） |
 | `config_file` | AIMET quantsim_config 路径或别名（`default` / `htp_v66`~`htp_v81`）；`None` 用 `default` |
-| `dataset_path` / `use_custom_calibration_data()` | 二者提供其一：图片数据集索引 txt，或预处理好的 `.raw` / `.npy` 张量数据集（`dataset_tensor_order` 指定 `nhwc` / `nchw`）；两者都未提供时 `convert()` 报错 |
+| `dataset_path`（构造器，必填） | 校准数据集索引 txt：每行一个图片路径或 `.npy` 文件路径（多输入时一行空格分隔多个路径）；`.npy` 文件须与原始 ONNX 模型的输入维度、布局一致（float32，`np.save` 保存），图片文件由工具链自动预处理。校准集统一经 `dataset_path` 提供（原 `use_custom_calibration_data()` 方法已移除） |
 | `convert()` 的 `mean_rgb` / `std_rgb` | 输入归一化参数，语义与 `OnnxToQNN` / `OnnxToRKNN` 一致（多输入传多个列表） |
 | `convert()` 的 `normalize_model` | `True`：把归一化烘焙进模型（校准输入为原始像素）；`False`：在校准/验证输入上应用 `(x-mean)/std` |
 | `convert()` 的 `export_encodings` | `False`（默认）：encodings 输出到临时目录（`clean()` 删除）；`True`：输出到 QDQ 同目录 |
@@ -297,7 +292,7 @@ qdq_path, enc_path = quantizer.convert(
 - **encodings JSON**（v2.0.0）：量化编码；可作为 QNN 的外置量化器使用（经 `OnnxToQNN.set_use_aimet()` 接入）
 - **精度分析产物**（调用 `set_do_accuracy_analysis()` 时）：`utilities/tmp/<模型名>_to_qdq_onnx/` 下 `onnx_accuracy_analysis/` 逐层 CSV、统计图 `onnx_accuracy_analysis_summary.png`、计算图 `onnx_graph_accuracy_analysis.html`
 
-> 数据集 txt 格式与 `OnnxToQNN` / `OnnxToRKNN` 完全一致：每行一个样本、多输入图片路径空格分隔、相对路径基于 txt 所在目录、letterbox 预处理。
+> 数据集 txt 格式与 `OnnxToQNN` 一致：每行一个样本（图片或 `.npy` 文件）、多输入路径空格分隔、相对路径基于 txt 所在目录；图片文件自动 letterbox 预处理，`.npy` 文件直接按模型输入加载。
 
 > 量化过程的临时产物在 `utilities/tmp/<模型名>_to_qdq_onnx/`，由 `clean()` 清理；`export_encodings=True` 时 encodings 与 QDQ ONNX 同目录，不属于临时文件。
 
@@ -343,22 +338,21 @@ converter.convert(
 ```python
 converter.do_hybrid_quantization(
     custom_hybrid=[[in1, out1]],   # 子图边界；[[X, X]] 表示单层
-    bitwidth="w8a16",              # 区域精度：w8a8 / w8a16 / w16a16
-    float_bitwidth=None,           # 16/32 表示区域保持 FP16/FP32
+    bitwidth="w8a16",              # 区域精度：'w8a8' / 'w8a16'（整数）或 'f16' / 'f32'（浮点保留）
     act_quant_schema=None,         # 注入激活的对称性 'asymmetric'/'symmetric'（None = 不写 is_symmetric）
 )
 ```
 
 两种模式（二选一）：
 1. **整数混合量化**（默认）：`bitwidth` 指定区域精度。
-   - 区域位宽只支持 `w8a8` / `w8a16` / `w16a16`：16bit 权重必须配 16bit 激活，`w16a8` 在构造期即被拒绝（HTP 无该 kernel）。
-   - `w8a16`（**推荐**）：区域激活 16bit，权重沿用全局 int8（全局默认 `w8a8`）；dsp v68 起可用。
-   - `w16a16`：区域激活+权重都 16bit（int16 权重，`sFxp_16`）。**需要 dsp_arch ≥ v73**（qcs8550/qcs9075），且只支持 Conv2d/DepthConv2d/TransposeConv2D/FullyConnected/Matmul/Batchnorm/LayerNorm；A16W16 要求**权重对称**，内部会用 `--restrict_quantization_steps "-0x8000 0x7F7F"`（Hexagon int16 权重范围限制）。
-   - 区域只接受「层范围 + 精度」：对称性/scale/offset **无需也无法指定**——w16a16 内部固定权重 symmetric；w8a16 的权重与 bias 编码完全交给量化器按注入的激活精度校准（`bias_scale = weight_scale × activation_scale`）。
+   - 区域位宽只支持 `w8a8` / `w8a16`（**推荐**）：区域激活 16bit，权重沿用全局 int8（全局默认 `w8a8`）；dsp v68 起可用。
+   - 区域只接受「层范围 + 精度」：对称性/scale/offset **无需也无法指定**——w8a16 的权重与 bias 编码完全交给量化器按注入的激活精度校准（`bias_scale = weight_scale × activation_scale`）。
    - **生产链闭合规则**：`Concat` / `Transpose` / `Reshape` / `Split` 等要求输入输出编码一致的算子，只有当其**所有由节点产生的输入都已进入区域**时才会被升级；否则工具会把整链按最小位宽拉齐，产出「16bit 标记 + 8bit scale」的矛盾编码。圈定子图时请把这类算子的上游一并纳入。
-2. **浮点保留**：设置 `float_bitwidth`（16=FP16 / 32=FP32），区域整体浮点。
+2. **浮点保留**：`bitwidth='f16'` / `'f32'`，区域整体浮点。
    - FP16 需要目标 SoC 支持 HTP float16 math（文档：*"on select Qualcomm SoCs"*）；实测 qcs6490(v68) 不支持，qcs8550(v73) 可用。
    - 浮点区域只注入激活为 float，权重/bias 由 converter 的"三件套一致"规则自动跟随为 float。
+
+> **注**：区域位宽目前支持 `w8a8` / `w8a16`（整数）或 `f16` / `f32`（浮点保留）；子图 `w16a16`（16bit 权重 + 16bit 激活）**暂不支持**。
 
 **实现方式**（`QnnHybridQuantGen`）：生成 `quantization_overrides`（0.6.1 schema），沿用 QAIRT 原有两步流程：
 
@@ -366,12 +360,9 @@ converter.do_hybrid_quantization(
 2. `qairt-quantizer --input_list <校准数据>`（全局位宽，如 w8a8）识别 DLC 里已注入的编码：目标层按注入位宽，其余张量按全局位宽校准补齐 → 混合精度 DLC；
 3. 之后照常写 config / 生成 context binary。
 
-注入内容按精度分两种：
-- **w8a16 / 浮点：只注入激活**（只写位宽/类型）。bias(32bit 定点) 的 scale = weight_scale × activation_scale、PReLU coeff 等激活域参数、以及权重的 per-channel 量化，都由量化器按注入精度重算，天然自洽。
-- **w16a16：注入目标 op 的激活 + 完整 per-channel 权重编码**。16bit 权重的 `min/max/scale`（对称、offset = 0/-2^15）只能来自真实校准，所以 `QnnHybridQuantGen` 内部先用自带的 `quantize_model()` 在**干净浮点 DLC** 上跑一遍全图 16/16 校准（带 `--restrict_quantization_steps "-0x8000 0x7F7F"`），再取目标 op 的编码合并进 overrides；这些中间产物会随 `clean()` 一起清理。
+**只注入激活**（只写位宽/类型/对称性）。bias(32bit 定点) 的 scale = weight_scale × activation_scale、PReLU coeff 等激活域参数、以及权重的 per-channel 量化，都由量化器按注入精度重算，天然自洽。
 
 > **不要手写只带位宽的权重/bias 注入**：量化器会认为该参数"已给定"而跳过校准——权重丢掉 per-channel（8 条塌成 1 条）、bias 偏约 2^Δbw 倍（实测 w8a16 下 bias scale 从 2.9e-08 变成 4.1e-10），精度直接崩掉。条目数还决定粒度：1 条 = per-tensor，N 条 = per-channel，per-channel 必须对称且带 offset，只写位宽会被 converter 拒绝（"Axis quantization is required to be symmetric..."）。
-> **开销**：仅 `w16a16` 会多跑一次全图 16/16 校准（≈ 一次 `qairt-quantizer`），w8a16/浮点没有额外开销。
 
 **RKNN（`OnnxToRKNN`）：**
 
@@ -388,11 +379,11 @@ converter.do_hybrid_quantization(
 
 | 项目 | QNN | RKNN |
 |------|-----|------|
-| 区域精度 | w8a8 / w8a16 / w16a16（整数）或 FP16/FP32 | 固定 FP16 |
-| 额外参数 | `bitwidth` / `float_bitwidth` / `act_quant_schema` | 无 |
-| 平台约束 | w16a16 需 dsp_arch ≥ v73；FP16 需 SoC 支持 | 无 |
+| 区域精度 | w8a8 / w8a16（整数）或 FP16/FP32（子图 w16a16 暂不支持） | 固定 FP16 |
+| 额外参数 | `bitwidth` / `act_quant_schema` | 无 |
+| 平台约束 | FP16 需 SoC 支持 | 无 |
 | 子图外 | 全局设置（默认 w8a8） | 8-bit |
-| 底层机制 | overrides（w8a16 只含激活；w16a16 内部先跑 16/16 校准再合并权重）→ 浮点 DLC → `qairt-quantizer` 补齐 | hybrid_quantization_step1/2 |
+| 底层机制 | overrides（只含激活）→ 浮点 DLC → `qairt-quantizer` 补齐 | hybrid_quantization_step1/2 |
 
 ---
 

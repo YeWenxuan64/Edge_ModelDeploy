@@ -24,9 +24,13 @@ class OnnxToRKNN:
 
             rknn_model_path (str): Path where the converted RKNN model file will be saved.
 
-            dataset_path (str | None): Path to a text file containing paths to dataset images for quantization. 
-                - The text file should contain one image path per line for single-input models, 
-                or multiple image paths separated by spaces for multi-input models.
+            dataset_path (str | None): Path to a text file containing the custom calibration dataset.
+                - Each line in the text file should represent a path to a image or .npy file.
+                - If the model has multiple inputs, the paths in each row should be separated by spaces.
+                
+                - The .npy calibration data must be preprocessed to match the original onnx model's input dimensions and format.
+                - The data must be saved in .npy format using np.save().
+
                 - Default is None. no quantization will be performed.
 
             target_platform (str): Target platform for the converted model. 

@@ -897,6 +897,19 @@ def get_onnx_model_info(onnx_model_or_path:onnx.ModelProto|str) -> dict[str, lis
 
     return model_info
 
+def decide_calibration_norm(onnx_model_info:dict[str, list[dict]], means:list[list], stds:list[list], normalize_model:bool) -> tuple[list[list], list[list]]:
+    input_shapes = [tuple(d for d in i['shape']) for i in onnx_model_info['inputs']]
+
+    if normalize_model:
+        calibration_mean = [[0] * input_shape[1] for input_shape in input_shapes]
+        calibration_std = [[1] * input_shape[1] for input_shape in input_shapes]
+
+    else: 
+        calibration_mean = means
+        calibration_std = stds
+
+    return calibration_mean, calibration_std
+
 def normalize_onnx_model(model:onnx.ModelProto, mean_rgb:list[list[int|float,]]=[[0, 0, 0]], std_rgb:list[list[int|float,]]=[[1, 1, 1]]) -> onnx.ModelProto:
     """
     Args:

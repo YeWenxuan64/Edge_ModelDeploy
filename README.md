@@ -42,10 +42,9 @@
 | 目标平台 | AI 处理器 | 芯片 | 量化格式 | 逐层（single）精度分析 |
 |---------|----------|------|---------|---------------------|
 | Rockchip | NPU | RK3588 / RK3576 / RK3566 ... | INT8 / FP16 / 混合量化（子图 FP16） | 由 RKNN Toolkit2 内置 `rknn.accuracy_analysis()` 提供 |
-| Qualcomm (HTP) | Hexagon NPU | QCS6490 / QCS8550 / QCS9075 / SC8280X ... | INT8 / INT4 / FP16 / 混合量化（子图 w8a16 / w16a16 / FP16 / FP32） | Linux 与 Windows ARM64（WoA）可用；Windows x86 无 HTP 后端，自动退化为仅累计（entire）分析 |
+| Qualcomm (HTP) | Hexagon NPU | QCS6490 / QCS8550 ... | INT8 / INT4 / FP16 / 混合量化（子图 w8a16 / FP16 / FP32） | Linux 与 Windows ARM64（WoA）可用；Windows x86 无 HTP 后端，自动退化为仅累计（entire）分析 |
 
 > - 位宽、量化算法、混合量化的具体参数见 [工具链使用指南](./docs/TOOLUSE.md)，精度指标含义见 [量化精度分析指南](./docs/ACCURACY_ANALYSIS.md)。
-> - 混合量化约束：`w16a16` 需 `dsp_arch ≥ v73`（qcs8550 / qcs9075）；FP16 区域需 SoC 支持 HTP float16 运算（实测 qcs6490 / v68 不支持）。
 > - 高通平台支持更多芯片，只是暂时没写上去。可以提issues附上想要硬件信息，小女子可以适配喵~ 🐾
 
 
@@ -143,7 +142,7 @@ Edge_ModelDeploy/
 > **提示：** <br>
 > 校准数据集不需要太大，通常 **50~200 张**具有代表性的图片即可达到良好量化精度<br>
 > 校准数据集推荐使用**符合模型应用场景**的通用数据集，比如自己训练的模型则需要使用自己的数据集<br>
-> 格式为每行一个图片路径的 `.txt` 文件。若模型有多个输入，则每行<输入个数>个图片路径<br>
+> 格式为 `.txt` 索引文件，每行一个样本的路径（图片文件，或 `.npy` 张量文件）；若模型有多个输入，则每行<输入个数>个路径，以空格分隔<br>
 > 可以用 `utilities/utils.py` 的 `collect_image_paths()` 自动扫描目录生成索引文件（见 [TOOLUSE.md](./docs/TOOLUSE.md#0-安装依赖与准备量化校准数据集)）
 
 
@@ -219,8 +218,8 @@ python Yolo26_onnx2qnn.py
 │    └─ Hybrid quant -> step1+2  │ │                                │ │ 4. to_onnx_qdq()               │
 │                                │ │ 3.5 do_hybrid_quantization()   │ │    QDQ ONNX + encodings JSON   │
 │ 4. rknn.export_rknn()          │ │    Hybrid overrides JSON       │ │        │             │         │
-│    Export .rknn model file     │ │    16-bit / FP16 subgraph      │ │        │             │         │
-│                                │ │    w16a16: extra 16/16 calib   │ │        │             │         │
+│    Export .rknn model file     │ │    w8a16 / FP16 / FP32 subgraph│ │        │             │         │
+│                                │ │                                │ │        │             │         │
 │ 5. rknn.release()              │ │                                │ │        │             │         │
 │    Release resources           │ │ 4. generate_calibration_data() │ │        │             │         │
 │                                │ │    Read imgs -> Preprocess     │ │        │             │         │
@@ -255,7 +254,7 @@ python Yolo26_onnx2qnn.py
 ```
 
 > - 图中步骤号即各转换类 `convert()` 内部的调用顺序；QNN 步骤 8 的方法名为 `generate_context_binary_model()`。
-> - **校准数据（步骤 4）先于 DLC 转换（步骤 5）**：混合量化的 `w16a16` 会用同一份校准数据先跑一遍全图 16/16 参考校准（框内 3.5），因此校准数据要提前生成。
+> - 校准数据（步骤 4）提前生成，供步骤 6 量化（`qairt-quantizer`）使用；步骤 5 的 DLC 转换不消耗校准数据。
 > - 未提供校准数据集时跳过步骤 6，且步骤 5 的 `qairt-converter` 会自动带 `--float_bitwidth 16`，产物为 FP16 DLC。
 > - `set_use_aimet()` 时 AIMET 取代步骤 4/6：由 AIMET 产出量化编码，经步骤 5 直接转成量化 DLC，子图混合精度走 AIMET 的 `set_tensor_precision()`。
 > - 量化精度分析不在此图内，见 [量化精度分析指南](./docs/ACCURACY_ANALYSIS.md)。
@@ -315,7 +314,7 @@ Edge_ModelDeploy/
 - [ ] **动态尺寸** — 仅支持**固定输入、输出尺寸**的模型，动态 shape 的模型需要手动固定后再走转换流程
 
 - [x] **QNN 混合量化** — 由于小女子太笨了，不会树和图数据结构，不会遍历计算图的特定节点来指定混合量化
-    - 支持 `QAIRT` 原生的混合精度量化：可对**指定子图**使用 16-bit 整数量化（如 w16a16）或保留 FP16/FP32 浮点精度，其余部分仍按全局设置（默认 w8a8）量化为 INT8
+    - 支持 `QAIRT` 原生的混合精度量化：可对**指定子图**使用 w8a16（8-bit 权重 + 16-bit 激活）或保留 FP16/FP32 浮点精度，其余部分仍按全局设置（默认 w8a8）量化为 INT8
     - 🛠️ 测试性支持（完成于 2026-08-12）
     - 🛠️ 重构于 2026-09-12
 

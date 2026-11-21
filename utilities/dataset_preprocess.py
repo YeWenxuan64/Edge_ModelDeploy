@@ -1,4 +1,3 @@
-import os
 import sys
 import copy
 from pathlib import Path
@@ -9,8 +8,8 @@ import numpy as np
 import cv2
 
 
-current_dir = os.path.dirname(os.path.abspath(__file__))  # 获取当前文件所在目录的绝对路径
-sys.path.append(current_dir)
+current_dir = Path(__file__).parent.resolve()
+sys.path.append(str(current_dir))
 
 from utils import letterbox_image, read_dataset_txt_to_list, clean_files_or_dirs
 from utils import OnnxExecutor, NumpySaver
@@ -30,8 +29,8 @@ class ProcessDatasetByModel:
         else:
             self.dataset_list_path = None
 
-        current_dir = os.path.dirname(os.path.abspath(__file__)) # 获取当前文件所在目录的绝对路径
-        self.tmp_dir = Path(os.path.join(current_dir, 'tmp')) # 构建tmp目录的绝对路径
+        current_dir = Path(__file__).parent.resolve() # 获取当前文件所在目录的绝对路径
+        self.tmp_dir = current_dir / "tmp" # 构建tmp目录的绝对路径
         self.output_dir = self.tmp_dir / self.output_dir_name
 
         self.loop_pair = None
@@ -637,34 +636,33 @@ class GenYoloCroppedDataset:
         clean_files_or_dirs(self.file_or_dir_to_clean)
 
 
-if __name__ == "__main__":
-    current_dir = os.path.dirname(os.path.abspath(__file__)) # 获取当前文件所在目录的绝对路径
-    parent_dir = os.path.dirname(current_dir)
+# if __name__ == "__main__":
+#     parent_dir = current_dir.parent
 
-    # 配置参数
-    dataset_path = os.path.join(parent_dir, 'datasets/datasets_face.txt')  # 输入图片索引文本
+#     # 配置参数
+#     dataset_path = os.path.join(parent_dir, 'datasets/datasets_face.txt')  # 输入图片索引文本
 
-    # 另一个AI模型路径
-    another_model1_path = 'nanotrack_v3_ModelDeploy/models_convert/onnx/NanoTrackV3_backbone_X_255.onnx'
-    another_model2_path = 'nanotrack_v3_ModelDeploy/models_convert/onnx/NanoTrackV3_backbone_T_127.onnx'
+#     # 另一个AI模型路径
+#     another_model1_path = 'nanotrack_v3_ModelDeploy/models_convert/onnx/NanoTrackV3_backbone_X_255.onnx'
+#     another_model2_path = 'nanotrack_v3_ModelDeploy/models_convert/onnx/NanoTrackV3_backbone_T_127.onnx'
 
-    # 创建对象并生成数据集
-    dataset_generator = GenYoloCroppedDataset(dataset_path, 'cropped_images2')
-    dataset_generator.set_postprocess_by_another_model(another_model1_path, process_target="input", output_shape="nchw", output_format='.npy')
-    dataset_generator.set_postprocess_by_another_model(another_model2_path, process_target="output", output_shape="nchw", output_format='.npy')
+#     # 创建对象并生成数据集
+#     dataset_generator = GenYoloCroppedDataset(dataset_path, 'cropped_images2')
+#     dataset_generator.set_postprocess_by_another_model(another_model1_path, process_target="input", output_shape="nchw", output_format='.npy')
+#     dataset_generator.set_postprocess_by_another_model(another_model2_path, process_target="output", output_shape="nchw", output_format='.npy')
 
-    cropped_list_path = dataset_generator.generate()
+#     cropped_list_path = dataset_generator.generate()
 
-    print(f"裁剪后的图片路径列表已保存到: {cropped_list_path}")
+#     print(f"裁剪后的图片路径列表已保存到: {cropped_list_path}")
 
-    #dataset_generator.clean()
+#     #dataset_generator.clean()
 
 
 
 
 
 class DatasetPreparator:
-    def __init__(self, dataset_path_or_lists:str|list[list[str]], onnx_model_info:dict[str, list[dict]], image_tensor_order:str="nchw"):
+    def __init__(self, dataset_path_or_lists:str|list[list[str]], onnx_model_info:dict[str, list[dict]]):
         """
         Args:
             dataset_path_or_lists (str|list[list[str]]): Index .txt file or list of the dataset
@@ -678,7 +676,11 @@ class DatasetPreparator:
             self.dataset_lines = read_dataset_txt_to_list(dataset_path_or_lists)
 
         self.onnx_model_info = onnx_model_info
-        self.image_tensor_order = image_tensor_order
+        self.set_tensor_order()
+
+    def set_tensor_order(self, original_npy_order:str="nchw", target_tensor_order:str="nchw"):
+        self.original_npy_order = original_npy_order
+        self.target_tensor_order = target_tensor_order
 
     def datasets_to_iterator(self, means:list[list[int]], stds:list[list[int]], with_file_path:bool=False) -> Iterator[dict[str, np.ndarray]]:
         input_info = self.onnx_model_info['inputs']
@@ -688,41 +690,37 @@ class DatasetPreparator:
         for file_paths in self.dataset_lines:
             sample = {}
 
-            for idx, (name, shape) in enumerate(zip(input_names, input_shapes)):
+            for idx, (input_name, shape) in enumerate(zip(input_names, input_shapes)):
                 one_file_path = Path(file_paths[idx])
                 mean_value, std_value = means[idx], stds[idx]
                 mean = np.asarray(mean_value, dtype=np.float32).ravel()
                 std = np.asarray(std_value, dtype=np.float32).ravel()
 
                 # 读取文件或图片
-                is_image = False
-                if one_file_path.suffix.lower() == '.npy':
-                    try:
-                        array = np.load(one_file_path) # numpy 数组文件：直接加载（自带 shape）
+                try:
+                    if one_file_path.suffix.lower() == '.npy':
+                        array = np.load(str(one_file_path)) # (n, c, h, w) or (n, h, w, c) float32
 
-                    except Exception as e:
-                        print(f"[datasets_to_tensor] Warning: could not load {one_file_path}: {e}")
-                        sample = {}
-                        break
+                        if self.original_npy_order == "nhwc":
+                            array = np.transpose(array, (0, 3, 1, 2)) # nhwc -> nchw
 
-                else:
-                    img:np.ndarray = cv2.imread(one_file_path) # (h, w, c) uint8
+                    else:
+                        img:np.ndarray = cv2.imread(str(one_file_path)) # (h, w, c) uint8
 
-                    if img is None:
-                        print(f"[datasets_to_tensor] Warning: could not read {one_file_path}")
-                        sample = {}
-                        break
+                        h, w = shape[-2:]  # (1, C, H, W)
+                        if not isinstance(h, int) or not isinstance(w, int):
+                            h, w = img.shape[:2]
 
-                    h, w = shape[-2:]  # (1, C, H, W)
-                    if not isinstance(h, int) or not isinstance(w, int):
-                        h, w = img.shape[:2]
+                        array = letterbox_image(img, (w, h), output_format='nchw', output_dtype='float32')
 
-                    array = letterbox_image(img, (w, h), output_format='nchw', output_dtype='float32')
-                    is_image = True
+                except Exception as e:
+                    print(f"[datasets_to_tensor] Warning: could not load {one_file_path}: {e}")
+                    sample = {}
+                    break
 
                 # 归一化
                 if not (np.all(mean == 0) and np.all(std == 1)):
-                    if array.ndim == 4:
+                    if array.ndim == 4: # (n, c, h, w)
                         size = array.shape[1]
                         broadcast = (1, size, 1, 1)
 
@@ -735,21 +733,20 @@ class DatasetPreparator:
                     array = (array - mean) / std
 
                 # array shape: (n, c, h, w)
-                if is_image and self.image_tensor_order == 'nhwc':
+                if self.target_tensor_order == "nhwc":
                     array = np.transpose(array, (0, 2, 3, 1)) # nchw -> nhwc
 
-                sample[name] = np.ascontiguousarray(array, dtype=np.float32)
+
+                sample[input_name] = np.ascontiguousarray(array, dtype=np.float32)
                 if with_file_path:
-                    sample['file_path'] = str(one_file_path)
+                    sample[f"{input_name}_file_path"] = str(one_file_path)
 
             if sample:
                 yield sample
 
-
     def save_datasets(self, folder_path:str, index_txt_path:str, means:list[list[int]], stds:list[list[int]], data_format:str=".npy"):
         dataset_dicts = list(self.datasets_to_iterator(means, stds, with_file_path=True))
         input_names = [inputs['name'] for inputs in self.onnx_model_info['inputs']]
-        input_nums = len(input_names)
 
         folder = Path(folder_path)
         folder.mkdir(parents=True, exist_ok=True) # 创建输出目录
@@ -757,25 +754,21 @@ class DatasetPreparator:
         calibration_file_pairs = []
         save_buffer:list[tuple[np.ndarray, str]] = []
 
-        for i in range(0, len(dataset_dicts), input_nums):
-            chunk = dataset_dicts[i:i + input_nums]
+        for dict in dataset_dicts:
             one_line_calibration_data_list = []
 
             for j, input_name in enumerate(input_names):
-                for dicts in chunk:
-                    if input_name in dicts:
-                        image_tensor = dicts[input_name] # np.ndarray (n, c, h, w)
-                        original_file_path = Path(dicts["file_path"])
+                if input_name in dict:
+                    image_tensor = dict[input_name] # np.ndarray (n, c, h, w)
+                    original_file_path = Path(dict[f"{input_name}_file_path"])
 
-                        output_path = str(folder / f"{original_file_path.stem}_in{j}{data_format}")
-                        one_line_calibration_data_list.append(output_path)
+                    output_path = str(folder / f"{original_file_path.stem}_in{j}{data_format}")
+                    one_line_calibration_data_list.append(output_path)
 
-                        save_buffer.append((image_tensor, output_path))
-                        if len(save_buffer) >= 16:
-                            NumpySaver.save_numpy_array(save_buffer, data_format)
-                            save_buffer.clear()
-
-                        break
+                    save_buffer.append((image_tensor, output_path))
+                    if len(save_buffer) >= 16:
+                        NumpySaver.save_numpy_array(save_buffer, data_format)
+                        save_buffer.clear()
 
             calibration_file_pairs.append(one_line_calibration_data_list)
 
@@ -791,3 +784,20 @@ class DatasetPreparator:
                 formatted_row = ' '.join(row)
                 f.write(formatted_row + '\n')
 
+if __name__ == "__main__":
+    from utils import get_onnx_model_info
+
+    dataset_path = current_dir / "tmp" / "cropped_image_pairs_list.txt"
+    onnx_path = current_dir / "tmp" / "nanotrackv3_track_1_96_8_8_1_3_255_255_to_qnn" / "nanotrackv3_track_1_96_8_8_1_3_255_255.onnx"
+    onnx_model_info = get_onnx_model_info(onnx_path)
+    set_input_order = "nhwc"
+
+    output_dir = current_dir / "tmp" / "nanotrackv3_track_1_96_8_8_1_3_255_255_to_qnn" / "calibration_data"
+    index_txt_path = current_dir / "tmp" / "nanotrackv3_track_1_96_8_8_1_3_255_255_to_qnn" / "calibration_data_index.txt"
+    Z_CHANNEL = 96
+    calib_mean=[[0] * Z_CHANNEL, [0, 0, 0]]
+    calib_std=[[1] * Z_CHANNEL, [1, 1, 1]]
+
+    dataset_preparator = DatasetPreparator(dataset_path, onnx_model_info)
+    dataset_preparator.set_tensor_order(original_npy_order=set_input_order, target_tensor_order=set_input_order)
+    dataset_preparator.save_datasets(output_dir, index_txt_path, calib_mean, calib_std, data_format=".raw")
