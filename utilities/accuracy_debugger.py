@@ -19,12 +19,10 @@ from onnx import helper, TensorProto
 current_dir = Path(__file__).parent.resolve()
 sys.path.append(str(current_dir))
 
-from utils import clean_files_or_dirs, run_command, MultThreadExetutor
+from utils import clean_files_or_dirs, run_command, MultThreadExetutor, sanitize_name
 from dataset_preprocess import DatasetPreparator
-from accuracy_analysis_utils import build_onnx_tensor_graph, save_layer_accuracy_csv, load_layer_accuracy_csv
+from accuracy_analysis_utils import build_onnx_tensor_graph, save_layer_accuracy_csv, load_layer_accuracy_csv, TensorViz, QuantEncoding
 from draw_accuracy_analysis import plot_accuracy_summary, AccuracyGraph
-
-
 
 
 class RknnAccuracyDebugger:
@@ -45,6 +43,9 @@ class RknnAccuracyDebugger:
 
         self.snapshot_dir = self.tmp_work_dir / 'snapshot'
         self.fused_model_path = self.tmp_work_dir / 'check3_fuse_ops.onnx'
+
+        self.tensor_viz:TensorViz = TensorViz()
+        self.layer_encodings:dict[str, QuantEncoding] = {}
 
         self.file_or_dir_to_clean:list[str] = []
         self.file_or_dir_to_clean.append(self.snapshot_dir)
@@ -114,6 +115,85 @@ class RknnAccuracyDebugger:
         print(f"Loaded {len(accuracy)} layers from {error_analysis_path}")
         return accuracy
 
+    def extract_encodings(self, quant_tab:dict) -> int:
+        """
+        从 RKNN 构建期的 quant_tab 提取标量激活编码。
+
+        Args:
+            quant_tab: rknn_base.quantizer.quant_tab；逐层编码取 qmethod='layer'
+                且 scale/zero_point 长度为 1 的项。
+
+        Returns:
+            count: 成功提取的编码数量。
+        """
+
+        self.layer_encodings = {}
+
+        for name, item in quant_tab.items():
+            encoding = QuantEncoding.rknn(item)
+            if encoding is not None:
+                self.layer_encodings[name] = encoding
+
+        print(f"[RknnAccuracyDebugger] tensor encodings: {len(self.layer_encodings)} layer(s).")
+
+        return len(self.layer_encodings)
+
+    def collect_tensor_viz(self) -> dict|None:
+        """
+        从 snapshot 的 golden/simulator npy 成对采集所有层。
+
+        编码优先使用 extract_encodings() 从 RKNN 构建期 quant_tab 提取的标量编码；
+        缺失时按未知处理（页面显示 —）。
+        只有 map_name_to_file.txt 与两侧 npy 目录都存在时才采集。
+
+        Returns:
+            payload: TensorViz payload dict；无法采集时返回 None。
+        """
+
+        map_path = self.snapshot_dir / 'map_name_to_file.txt'
+        golden_dir = self.snapshot_dir / 'golden/npy'
+        simulator_dir = self.snapshot_dir / 'simulator/npy'
+
+        if not map_path.exists() or not golden_dir.is_dir() or not simulator_dir.is_dir():
+            return None
+
+        with open(map_path, 'r', encoding='utf-8') as f:
+            for line in f:
+                parts = line.split()
+                if len(parts) < 2:
+                    continue
+
+                layer_name = parts[0]
+                if layer_name.endswith('_int8'):
+                    continue
+
+                npy_name = Path(parts[-1]).with_suffix('.npy').name
+                golden_path = golden_dir / npy_name
+                simulator_path = simulator_dir / npy_name
+                if not golden_path.exists() or not simulator_path.exists():
+                    continue
+
+                try:
+                    golden = np.load(golden_path)
+                    quant = np.load(simulator_path)
+                except Exception as exc:
+                    print(f"[RknnAccuracyDebugger] Error: skip {layer_name}: {exc}")
+                    continue
+
+                if golden.size == 0 or golden.size != quant.size:
+                    continue
+
+                self.tensor_viz.capture(layer_name, golden, quant,
+                                        self.layer_encodings.get(layer_name))
+
+        if self.tensor_viz.is_empty():
+            return None
+
+        print(f"[RknnAccuracyDebugger] tensor viz: {len(self.tensor_viz)} layer(s), "
+              f"{len(self.layer_encodings)} encoding(s) available.")
+
+        return self.tensor_viz.payload()
+
     def render_combined_report(self, show:bool=True):
         """
         可视化 RKNN 精度分析结果（欧氏距离柱状图 + 余弦相似度折线图）。
@@ -138,6 +218,7 @@ class RknnAccuracyDebugger:
 
         output_path = self.tmp_work_dir / 'rknn_graph_accuracy_analysis.html'
         graph_model_path = self.fused_model_path if self.fused_model_path.exists() else self.tmp_model_path
+        self.collect_tensor_viz()
 
         viz = AccuracyGraph(
             accuracy,
@@ -145,6 +226,7 @@ class RknnAccuracyDebugger:
             output_path,
             sanitize=False,
             include_input=False,
+            tensor_payload=self.tensor_viz.payload(),
         )
         html_path = viz.render(show=show)
         self.file_or_dir_to_clean.append(html_path)
@@ -180,6 +262,7 @@ class QnnAccuracyDebugger:
         
         self.debugger_picture_list = [Path(p).resolve() for p in debugger_picture_list if Path(p).exists()]
         self.accuracy_csv_path = self.working_dir / 'qnn_accuracy_analysis_layers.csv'
+        self.tensor_viz:TensorViz = TensorViz()
         
         if sys.platform.startswith('win'):
             # golden(FP32 全层 dump)走 CPU;量化推理/context-binary 只能走 HTP
@@ -447,6 +530,19 @@ class QnnAccuracyDebugger:
             order = sorted(common)
         print(f"[QAIRTAccuracyDebugger] matched layers: {len(order)}")
 
+        # 编码精度采集：所有能对上的张量都采集；编码反射失败时按未知处理
+        encodings:dict[str, QuantEncoding] = {}
+        if self.target_dlc_path:
+            try:
+                entries = DlcV2EncodingExporter(self.target_dlc_path).to_dict().get('encodings', [])
+                for entry in entries:
+                    name = sanitize_name(entry.get('name', ''), collapse_underscores=False)
+                    enc = QuantEncoding.qnn(entry)
+                    if enc is not None:
+                        encodings[name] = enc
+            except Exception as exc:
+                print(f"[QAIRTAccuracyDebugger] tensor viz encodings unavailable: {exc}")
+
         # 统一 dict：{层名: {entire_cos/euc/mse 有值, single 侧 None}}
         accuracy = {}
         for n in order:
@@ -457,6 +553,7 @@ class QnnAccuracyDebugger:
                 'entire_mse': float(np.mean((a - b) ** 2)),
                 'single_cos': None, 'single_euc': None,
             }
+            self.tensor_viz.capture(n, a, b, encodings.get(n))
 
         self.save_accuracy_analysis_csv(accuracy, kind='entire')
 
@@ -587,6 +684,7 @@ class QnnAccuracyDebugger:
             layer_display=lambda g, k: g['tensors'].get(k, k),
             dlc_candidates=dlc_candidates,
             dlc_io=dlc_io,
+            tensor_payload=self.tensor_viz.payload(),
         )
         html_path = viz.render(show=show)
         self.file_or_dir_to_clean.append(html_path)
@@ -1747,7 +1845,7 @@ class QnnTruncatedAccuracyAnalysis:
     def _sanitize_name(self, name:str) -> str:
         """张量名 -> 输出 raw 文件名（qnn-net-run: 非字母数字下划线统一替换为 '_'）。"""
 
-        return re.sub(r'[^A-Za-z0-9_]', '_', name)
+        return sanitize_name(name, collapse_underscores=False)
 
     def make_layer_override_json(self, io_tensor_names:list, by_name:dict,
                                  out_json_path:str) -> str:

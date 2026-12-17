@@ -141,11 +141,20 @@ def clean_files_or_dirs(file_or_dir_list:list) -> tuple[int, int]:
     print(f"cleaned {file_count} files and {dir_count} dirs")
     return file_count, dir_count
 
-def sanitize_name(name:str, replace_chars:str=r'()[]{}-\/:*?"<>|,') -> str:
-    """将指定字符替换为 '_',并将连续下划线合并为一个"""
-    trans_table = str.maketrans(replace_chars, '_' * len(replace_chars))
-    name = name.translate(trans_table)
-    name = re.sub(r'_+', '_', name).strip('_')
+def sanitize_name(name:str, collapse_underscores:bool=True) -> str:
+    """
+    将非字母数字下划线统一替换为 '_'。
+
+    Args:
+        name: 原始名称。
+        collapse_underscores: 是否将连续下划线合并为一个并去掉首尾下划线；
+            False 时保留原始下划线位置，供 QNN raw 文件名等精确匹配使用。
+    """
+
+    name = re.sub(r'[^A-Za-z0-9_]', '_', name)
+    if collapse_underscores:
+        name = re.sub(r'_+', '_', name).strip('_')
+
     return name
 
 def parse_bitwidth(bitwidth:str) -> tuple[bool, int, int]:

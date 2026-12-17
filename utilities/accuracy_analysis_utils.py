@@ -1,8 +1,11 @@
 import re
 import csv
+import base64
 from pathlib import Path
+from dataclasses import dataclass
 from collections import defaultdict, deque
 
+import numpy as np
 from onnx import helper, TensorProto
 
 
@@ -454,4 +457,441 @@ def build_terminal_nodes(rows: list[dict], children: dict, parents: dict, graph:
         output_rows.append({'layer_name': node_name, 'op_type': 'Output', **out_acc})
 
     return input_rows, output_rows, input_layers, output_layers, aug_children, aug_parents
+
+
+@dataclass(frozen=True)
+class QuantEncoding:
+    """
+    一个张量的量化编码，统一成 AIMET 约定 real = (q - zero_point) * scale。
+
+    scale/zero_point 为 None 表示编码未知（如 RKNN 快照）；列表表示逐通道编码，
+    当前 TensorViz 只画逐张量边界，逐通道编码会按未知处理。
+    """
+
+    scale:float|tuple[float, ...]|None
+    zero_point:float|tuple[float, ...]|None
+    qmin:int = -128
+    qmax:int = 127
+    axis:int|None = None
+
+    @staticmethod
+    def _dtype_range(dtype:str) -> tuple[int, int]:
+        """
+        按 dtype 位宽与符号返回整数范围，如 int8 -> (-128, 127)、uint16 -> (0, 65535)。
+        """
+
+        text = str(dtype).lower()
+        matched = re.search(r'(\d+)', text)
+        bits = 8
+        if matched is not None:
+            bits = int(matched.group(1))
+
+        if 'uint' in text:
+            qmin, qmax = 0, (1 << bits) - 1
+
+        else:
+            qmin, qmax = -(1 << (bits - 1)), (1 << (bits - 1)) - 1
+
+        return qmin, qmax
+
+    @classmethod
+    def aimet(cls, scale:float, zero_point:float, dtype:str='int8', axis:int|None=None) -> 'QuantEncoding':
+        """
+        按 AIMET 导出的 (scale, zero_point, dtype) 构造编码。
+        """
+
+        qmin, qmax = cls._dtype_range(dtype)
+
+        return cls(scale, zero_point, qmin, qmax, axis)
+
+    @classmethod
+    def qnn(cls, entry:dict) -> 'QuantEncoding|None':
+        """
+        按 QNN V2 编码条目构造编码；逐通道或非整数类型返回 None。
+
+        QNN 导出的是负 offset，内部翻成正的 zero_point。
+        """
+
+        scale = entry.get('y_scale')
+        offset = entry.get('y_zero_point', 0)
+        dtype = str(entry.get('output_dtype', 'uint8'))
+
+        if scale is None or isinstance(scale, list) or isinstance(offset, list):
+            return None
+
+        if 'int' not in dtype.lower():
+            return None
+
+        qmin, qmax = cls._dtype_range(dtype)
+
+        return cls(float(scale), -float(offset), qmin, qmax)
+
+    @classmethod
+    def rknn(cls, entry:dict) -> 'QuantEncoding|None':
+        """
+        按 RKNN quant_tab 条目构造标量激活编码；逐通道或缺失编码返回 None。
+        """
+
+        if not isinstance(entry, dict):
+            return None
+
+        if entry.get('qmethod') != 'layer':
+            return None
+
+        scale = entry.get('scale')
+        zero_point = entry.get('zero_point')
+        dtype = str(entry.get('dtype', ''))
+
+        if not isinstance(scale, list) or len(scale) != 1:
+            return None
+
+        if not isinstance(zero_point, list) or len(zero_point) != 1:
+            return None
+
+        if 'int' not in dtype.lower() and 'float' not in dtype.lower():
+            return None
+
+        return cls.aimet(float(scale[0]), float(zero_point[0]), dtype=dtype)
+
+    @classmethod
+    def unknown(cls) -> 'QuantEncoding':
+        """
+        编码未知占位；页面显示为 —。
+        """
+
+        return cls(None, None)
+
+    def bounds(self) -> tuple[float, float]|None:
+        """
+        返回可表示值域 (lo, hi)；逐通道或未知编码返回 None。
+        """
+
+        if self.scale is None or self.zero_point is None:
+            return None
+
+        if isinstance(self.scale, (list, tuple)) or isinstance(self.zero_point, (list, tuple)):
+            return None
+
+        lo = (self.qmin - self.zero_point) * self.scale
+        hi = (self.qmax - self.zero_point) * self.scale
+
+        return float(lo), float(hi)
+
+
+class TensorViz:
+    """
+    编码精度采集器：只比较模型实际导出的张量，不施加 sigmoid/softmax。
+
+    分析器在拿到同输入 golden/quant 数组的位置调用 capture；所有张量共用一套
+    值域统计、直方图、降采样点与自动标注，最终由 payload() 交给 AccuracyGraph。
+    """
+
+    MAX_POINTS = 1024
+    TOP_POINTS = 256
+    BOTTOM_POINTS = 64
+    CLIP_POINTS = 704
+    GRID_WIDTH = 320
+    GRID_HEIGHT = 240
+    HIST_BINS = 96
+    CLIP_SHOW = 0.0002
+    SAT_SHOW = 0.01
+
+    def __init__(self):
+        self._items:dict[str, dict] = {}
+
+    def __len__(self) -> int:
+        """
+        已采集的张量数量。
+        """
+
+        return len(self._items)
+
+    def is_empty(self) -> bool:
+        """
+        是否尚未采集任何张量。
+        """
+
+        return not self._items
+
+    def capture(self, name:str, golden:np.ndarray, quant:np.ndarray, encoding:QuantEncoding|None=None) -> None:
+        """
+        采集一个张量的 golden/quant 数组与可选编码。
+
+        Args:
+            name: 张量名（与 AccuracyGraph 的 accuracy 键一致）。
+            golden: 真值数组 np.ndarray。
+            quant: 量化后数组 np.ndarray，元素数与 golden 相同。
+            encoding: 量化编码 QuantEncoding|None；None 表示编码未知。
+        """
+
+        g = np.asarray(golden).astype(np.float64, copy=False).ravel()
+        q = np.asarray(quant).astype(np.float64, copy=False).ravel()
+
+        if g.size == 0 or g.size != q.size:
+            return
+
+        finite = np.isfinite(g) & np.isfinite(q)
+        if not finite.all():
+            g = g[finite]
+            q = q[finite]
+
+        if g.size == 0:
+            return
+
+        self._items[name] = self._build(g, q, encoding)
+
+    def payload(self) -> dict:
+        """
+        返回 JSON-safe 的 payload：{"tensors": {张量名: 图表数据}}。
+        """
+
+        return {'tensors': self._items}
+
+    def _build(self, g:np.ndarray, q:np.ndarray, encoding:QuantEncoding|None) -> dict:
+        """
+        组装单个张量的 range/stats/hist/points/flags。
+        """
+
+        bounds = encoding.bounds() if encoding is not None else None
+        xmin, xmax = self._value_range(g, q, bounds)
+        stats = self._stats(g, q, bounds)
+        hist = self._hist(g, xmin, xmax)
+        sig_min = float(self._sigmoid(xmin))
+        sig_max = float(self._sigmoid(xmax))
+        hist_sigmoid = self._hist(self._sigmoid(g), sig_min, sig_max)
+        points = self._sample(g, q, bounds, xmin, xmax)
+        flags = self._flags(stats, encoding)
+
+        item = {
+            'enc': self._encoding_payload(encoding, bounds),
+            'domain': 'value',
+            'range': {'xmin': xmin, 'xmax': xmax},
+            'stats': stats,
+            'hist': hist,
+            'hist_sigmoid': hist_sigmoid,
+            'points': points,
+            'flags': flags,
+        }
+
+        return item
+
+    @staticmethod
+    def _encoding_payload(encoding:QuantEncoding|None, bounds:tuple[float, float]|None) -> dict|None:
+        """
+        编码转 JSON；未知或逐通道编码返回 None（页面显示 —）。
+        """
+
+        if encoding is None or bounds is None:
+            return None
+
+        return {
+            'scale': float(encoding.scale),
+            'zero_point': float(encoding.zero_point),
+            'qmin': int(encoding.qmin),
+            'qmax': int(encoding.qmax),
+            'axis': encoding.axis,
+            'lo': bounds[0],
+            'hi': bounds[1],
+        }
+
+    @staticmethod
+    def _value_range(g:np.ndarray, q:np.ndarray, bounds:tuple[float, float]|None) -> tuple[float, float]:
+        """
+        计算 A+B 图的坐标范围（含编码边界与 4% 余量）。
+        """
+
+        xmin = float(min(g.min(), q.min()))
+        xmax = float(max(g.max(), q.max()))
+
+        if bounds is not None:
+            xmin = min(xmin, bounds[0])
+            xmax = max(xmax, bounds[1])
+
+        pad = (xmax - xmin) * 0.04
+        if pad <= 0:
+            pad = max(abs(xmax), 1.0) * 0.04
+
+        return xmin - pad, xmax + pad
+
+    @staticmethod
+    def _stats(g:np.ndarray, q:np.ndarray, bounds:tuple[float, float]|None) -> dict:
+        """
+        计算值域统计；编码未知时 clip/sat 记 0，级数按观测值统计。
+        """
+
+        stats = {
+            'golden_min': float(g.min()),
+            'golden_max': float(g.max()),
+            'quant_min': float(q.min()),
+            'quant_max': float(q.max()),
+            'clip_hi_frac': 0.0,
+            'clip_lo_frac': 0.0,
+            'sat_hi_frac': 0.0,
+            'sat_lo_frac': 0.0,
+            'peak_retention': None,
+        }
+
+        if g.max() != 0:
+            stats['peak_retention'] = float(q.max() / g.max())
+
+        if bounds is not None:
+            lo, hi = bounds
+            stats['clip_hi_frac'] = float(np.mean(g > hi))
+            stats['clip_lo_frac'] = float(np.mean(g < lo))
+            stats['sat_hi_frac'] = float(np.mean(q >= hi))
+            stats['sat_lo_frac'] = float(np.mean(q <= lo))
+
+        stats['used_levels'] = int(np.unique(q).size)
+
+        return stats
+
+    @staticmethod
+    def _sigmoid(values) -> np.ndarray:
+        """
+        逐元素 sigmoid；只用于 sigmoid 派生预览，极端 logits 的 overflow 忽略。
+        """
+
+        with np.errstate(over='ignore'):
+            return 1.0 / (1.0 + np.exp(-np.asarray(values, dtype=np.float64)))
+
+    def _hist(self, g:np.ndarray, xmin:float, xmax:float) -> dict:
+        """
+        真值直方图（HIST_BINS 桶）。
+        """
+
+        counts, edges = np.histogram(g, bins=self.HIST_BINS, range=(xmin, xmax))
+
+        return {
+            'xmin': xmin,
+            'xmax': xmax,
+            'bins': int(self.HIST_BINS),
+            'format': 'u32',
+            'counts': self._b64(np.asarray(counts, dtype='<u4')),
+        }
+
+    @staticmethod
+    def _b64(values:np.ndarray) -> str:
+        """
+        连续数组转 base64 字符串。
+        """
+
+        return base64.b64encode(np.ascontiguousarray(values).tobytes()).decode('ascii')
+
+    def _sample(self, g:np.ndarray, q:np.ndarray, bounds:tuple[float, float]|None,
+                xmin:float, xmax:float) -> dict:
+        """
+        分层降采样、网格去重并编码为 base64 uint16 点对。
+
+        越界点优先全保留（超过 CLIP_POINTS 再均匀抽），另取 golden
+        top/bottom 极值与其余均匀点；越界/极值点不参与网格合并，普通点
+        按 320x240 显示网格每格留一个。统计值始终用全量数组。
+        """
+
+        if bounds is None:
+            clip_all = np.zeros(g.size, dtype=np.int8)
+
+        else:
+            lo, hi = bounds
+            clip_all = np.zeros(g.size, dtype=np.int8)
+            clip_all[g > hi] = 1
+            clip_all[g < lo] = 2
+
+        span = xmax - xmin
+        if span <= 0:
+            span = 1.0
+
+        if g.size <= self.MAX_POINTS:
+            selected = np.arange(g.size)
+
+        else:
+            protected_all = np.zeros(g.size, dtype=bool)
+
+            clip_index = np.flatnonzero(clip_all)
+            if clip_index.size > self.CLIP_POINTS:
+                pick = np.linspace(0, clip_index.size - 1, self.CLIP_POINTS).astype(np.int64)
+                clip_index = clip_index[np.unique(pick)]
+
+            top_index = np.argpartition(g, g.size - self.TOP_POINTS)[g.size - self.TOP_POINTS:]
+            bottom_index = np.argpartition(g, self.BOTTOM_POINTS - 1)[:self.BOTTOM_POINTS]
+            protected_all[clip_index] = True
+            protected_all[top_index] = True
+            protected_all[bottom_index] = True
+
+            selected = np.unique(np.concatenate([clip_index, top_index, bottom_index]))
+
+            remaining = self.MAX_POINTS - selected.size
+            if remaining > 0:
+                keep = np.zeros(g.size, dtype=bool)
+                keep[selected] = True
+                rest_index = np.flatnonzero(~keep)
+
+                pick = np.linspace(0, rest_index.size - 1, remaining).astype(np.int64)
+                selected = np.concatenate([selected, rest_index[np.unique(pick)]])
+
+            selected = np.sort(selected)
+
+            # 普通点按显示网格去重；越界点与 top/bottom 不经此步。
+            protected = protected_all[selected]
+            cell_x = np.clip(((g[selected] - xmin) / span * self.GRID_WIDTH).astype(np.int64),
+                             0, self.GRID_WIDTH - 1)
+            cell_y = np.clip(((q[selected] - xmin) / span * self.GRID_HEIGHT).astype(np.int64),
+                             0, self.GRID_HEIGHT - 1)
+            cell_key = cell_x * self.GRID_HEIGHT + cell_y
+
+            keep = protected.copy()
+            free_index = np.flatnonzero(~protected)
+            if free_index.size:
+                _, first = np.unique(cell_key[free_index], return_index=True)
+                keep[free_index[first]] = True
+
+            selected = selected[keep]
+
+        g_code = np.clip(np.round((g[selected] - xmin) / span * 65535), 0, 65535).astype('<u2')
+        q_code = np.clip(np.round((q[selected] - xmin) / span * 65535), 0, 65535).astype('<u2')
+        clip_code = clip_all[selected].astype(np.uint8)
+
+        return {
+            'format': 'u16',
+            'n': int(selected.size),
+            'g': self._b64(g_code),
+            'q': self._b64(q_code),
+            'clip': self._b64(clip_code),
+        }
+
+    def _flags(self, stats:dict, encoding:QuantEncoding|None) -> list[dict]:
+        """
+        按编码与统计阈值生成自动标注。
+        """
+
+        flags:list[dict] = []
+        peak = stats['peak_retention']
+
+        if encoding is None or encoding.bounds() is None:
+            flags.append({'level': 'warn', 'text': '编码未知（—）：只显示观测值域与峰值保留'})
+
+            if peak is not None and peak < 0.95:
+                flags.append({'level': 'bad', 'text': f'峰值保留 {peak * 100:.1f}%'})
+
+            return flags
+
+        clip_hi = stats['clip_hi_frac']
+        clip_lo = stats['clip_lo_frac']
+        sat = stats['sat_hi_frac'] + stats['sat_lo_frac']
+
+        if clip_hi > self.CLIP_SHOW:
+            flags.append({'level': 'bad', 'text': f'上界截断 {clip_hi * 100:.2f}%'})
+
+        if clip_lo > self.CLIP_SHOW:
+            flags.append({'level': 'bad', 'text': f'下界截断 {clip_lo * 100:.2f}%'})
+
+        if clip_hi <= self.CLIP_SHOW and clip_lo <= self.CLIP_SHOW:
+            flags.append({'level': 'ok', 'text': '编码覆盖真实范围'})
+
+        if peak is not None and peak < 0.95:
+            flags.append({'level': 'bad', 'text': f'峰值保留 {peak * 100:.1f}%'})
+
+        if sat > self.SAT_SHOW:
+            flags.append({'level': 'bad', 'text': f'贴边饱和 {sat * 100:.2f}%'})
+
+        return flags
 

@@ -293,7 +293,6 @@ class AimetOnnxQuantizer:
         self.config_file = config_file
 
         sanitize_model_name = sanitize_name(self.model_path.stem)
-        self.modified_model_path = self.tmp_work_dir / f"{sanitize_model_name}.onnx"
 
         # 临时工作目录
         if tmp_work_dir is None:
@@ -301,6 +300,8 @@ class AimetOnnxQuantizer:
             self.tmp_work_dir = tmp_dir / f"{sanitize_model_name}_to_qdq_onnx"
         else:
             self.tmp_work_dir = Path(tmp_work_dir).resolve()
+
+        self.modified_model_path = self.tmp_work_dir / f"{sanitize_model_name}.onnx"
         
         self.accuracy_analyzer = None
         self.file_or_dir_to_clean:list = []

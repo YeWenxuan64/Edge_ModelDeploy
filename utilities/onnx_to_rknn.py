@@ -127,22 +127,18 @@ class OnnxToRKNN:
 
         print(f"[OnnxToRKNN] do_hybrid_quantization: custom_hybrid={self.custom_hybrid}")
 
-    def set_do_accuracy_analysis(self, accuracy_analysis_picture_list:list[str]|None=None):
+    def set_do_accuracy_analysis(self, accuracy_analysis_picture_list:list[str]):
         """
         Args:
             accuracy_analysis_picture_list (list[str], optional): A list of image paths required for model accuracy analysis. 
-                - Each element in the list should be a path to an image. 
+                - Each element in the list should be a path to an image or npy. 
                 - For models with a single input, provide a single image path. 
                 - For models with multiple inputs, provide multiple image paths. Example: ['/home/xxx/1.jpg', '/home/xxx/2.jpg']
-                - Defaults to None.
         """
-        if accuracy_analysis_picture_list is not None:
-            self.accuracy_analysis_picture_list = [str(Path(path).resolve()) for path in accuracy_analysis_picture_list]
-            from accuracy_debugger import RknnAccuracyDebugger
-            self.accuracy_analyzer = RknnAccuracyDebugger(self.tmp_work_dir, self.tmp_model_path)
-        else:
-            self.accuracy_analysis_picture_list = None
-            self.accuracy_analyzer = None
+
+        self.accuracy_analysis_picture_list = [str(Path(path).resolve()) for path in accuracy_analysis_picture_list]
+        from accuracy_debugger import RknnAccuracyDebugger
+        self.accuracy_analyzer = RknnAccuracyDebugger(self.tmp_work_dir, self.tmp_model_path)
 
         print(f"[OnnxToRKNN] set_do_accuracy_analysis: accuracy_analysis_picture_list={self.accuracy_analysis_picture_list}")
 
@@ -231,7 +227,14 @@ class OnnxToRKNN:
                 self.file_or_dir_to_clean.extend([self.tmp_work_dir / file for file in tmp_hybrid_quant_cfg])
 
                 ret = rknn.hybrid_quantization_step1(dataset=self.dataset_path, proposal=False, custom_hybrid=self.custom_hybrid)
-                ret = rknn.hybrid_quantization_step2(model_input, data_input, model_quantization_cfg)  
+                if ret != 0:
+                    print('[OnnxToRKNN] Hybrid quantization step1 failed!')
+                    exit(ret)
+
+                # step2 不能复用已 load_onnx/step1 的实例
+                rknn.release()
+                rknn = RKNN(verbose=True)
+                ret = rknn.hybrid_quantization_step2(model_input, data_input, model_quantization_cfg)
         else:
             ret = rknn.build(do_quantization=False)
 
@@ -239,6 +242,18 @@ class OnnxToRKNN:
             print('[OnnxToRKNN] Build model failed!')
             exit(ret)
         print('[OnnxToRKNN] done')
+
+        if self.accuracy_analyzer is not None:
+            try:
+                rknn_base = getattr(rknn, 'rknn_base', None)
+                if hasattr(rknn_base, 'quantizer'):
+                    quantizer = rknn_base.quantizer
+                    if hasattr(quantizer, 'quant_tab'):
+                        quant_tab = quantizer.quant_tab
+                        if isinstance(quant_tab, dict):
+                            self.accuracy_analyzer.extract_encodings(quant_tab)
+            except Exception as exc:
+                print(f'[OnnxToRKNN] tensor viz encodings unavailable: {exc}')
 
         # Export rknn model
         print('[OnnxToRKNN] Export rknn model')

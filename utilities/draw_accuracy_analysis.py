@@ -167,7 +167,6 @@ def plot_accuracy_summary(accuracy: dict = None, entire_val_color: str = "blue",
     return save_path
 
 
-
 class NetronGraphLayout:
     """按有序内部节点和邻接关系计算 Netron 风格几何，不读取模型或指标。"""
 
@@ -1389,6 +1388,7 @@ class NetronGraphLayout:
 
         return data
 
+
 class AccuracyGraph:
     """将 RKNN/QNN 层精度渲染为纵向 DAG 的自包含 HTML。
 
@@ -1448,7 +1448,8 @@ class AccuracyGraph:
 
     def __init__(self, accuracy:dict, onnx_path:str|Path, output_path:str|Path,
                  title:str|None=None, *, sanitize:bool=False, include_input:bool=False,
-                 layer_display=None, dlc_candidates:list[dict]|None=None, dlc_io:dict|None=None):
+                 layer_display=None, dlc_candidates:list[dict]|None=None, dlc_io:dict|None=None,
+                 tensor_payload:dict|None=None):
         """由输出张量的精度字典构建报告，ONNX 结构只读取一次。
 
         accuracy 的值包含 METRIC_KEYS 与可选 op_type；缺失指标保留 None。
@@ -1457,6 +1458,7 @@ class AccuracyGraph:
         layer_display(graph, key) 只还原张量关联键，真实算子名另作界面显示。
         dlc_candidates 非空时按 DLC 的全部候选及实际输入/输出构图，包含融合层；
         否则按 ONNX 张量依赖构图。dlc_io 提供实际图边界，缺失时使用原启发式。
+        tensor_payload 为 TensorViz.payload()，渲染底部编码精度面板。
         """
 
         self._accuracy = accuracy or {}
@@ -1485,6 +1487,30 @@ class AccuracyGraph:
             self._parse_accuracy_from_dlc(name_of, dlc_candidates, dlc_io or {}, include_input)
         else:
             self._parse_accuracy_from_onnx(graph, name_of, include_input)
+
+        self.tensor_viz:dict = {'tensors': {}}
+        self.attach_tensor_viz(tensor_payload)
+
+    def attach_tensor_viz(self, payload:dict|None) -> int:
+        """
+        接入 TensorViz.payload()，返回可用张量数量。
+
+        Args:
+            payload: {'tensors': {张量名: 图表数据}}；None/空表示本次不显示编码精度。
+        """
+
+        if not payload:
+            self.tensor_viz = {'tensors': {}}
+
+            return 0
+
+        tensors = payload.get('tensors')
+        if tensors is None:
+            tensors = payload
+
+        self.tensor_viz = {'tensors': tensors or {}}
+
+        return len(self.tensor_viz['tensors'])
 
     def _io_spec(self, *names:str|None) -> dict:
         """按候选名查 IO 张量的 dtype/shape；DLC 元信息优先，ONNX 结构图兜底。"""
@@ -1841,21 +1867,16 @@ class AccuracyGraph:
         return mantissa + separator + exponent
 
     def _svg_node(self, op:str, row:dict) -> str:
-        """生成类型色栏、累计大字色块和单层小字组成的节点。"""
-
-        import base64
+        """生成节点内部 SVG 片段（外层 g 与位置由 render 注入）。"""
 
         width, height = int(self.NODE_WIDTH), int(self.NODE_HEIGHT)
         top_fill = self._op_color(op)
         top_text = self._text_color_for(top_fill)
         svg = [
-            f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}">'
-            f'<defs><clipPath id="cp"><rect x="0" y="0" width="{width}" height="{height}" '
-            'rx="12" ry="12"/></clipPath></defs>',
-            f'<rect x="0" y="0" width="{width}" height="34" fill="{top_fill}" clip-path="url(#cp)"/>',
+            f'<rect x="0" y="0" width="{width}" height="34" fill="{top_fill}" clip-path="url(#node-clip)"/>',
             f'<text x="{width/2}" y="24" font-family="Arial" font-size="16" fill="{top_text}" '
             f'text-anchor="middle" font-weight="bold">{html.escape(op)}</text>',
-            f'<rect x="0" y="34" width="{width}" height="52" fill="#fff" clip-path="url(#cp)"/>',
+            f'<rect x="0" y="34" width="{width}" height="52" fill="#fff" clip-path="url(#node-clip)"/>',
             f'<line x1="{width//2}" y1="39" x2="{width//2}" y2="81" stroke="#edf1f5"/>',
         ]
 
@@ -1887,10 +1908,9 @@ class AccuracyGraph:
                            f'font-weight="{weight}" fill="{fill}">{html.escape(label)}</text>')
 
         svg.append(f'<rect x="0.5" y="0.5" width="{width-1}" height="{height-1}" rx="12" ry="12" '
-                   'fill="none" stroke="#94a3b8" stroke-width="1"/></svg>')
-        image = 'data:image/svg+xml;base64,' + base64.b64encode(''.join(svg).encode('utf-8')).decode('ascii')
+                   'fill="none" stroke="#94a3b8" stroke-width="1"/>')
 
-        return image
+        return ''.join(svg)
 
     def _build_edge_paths(self, real_pos:dict, dummy_pos:dict, edge_routes:dict, *,
                           layout:NetronGraphLayout|None=None) -> list:
@@ -1912,326 +1932,17 @@ class AccuracyGraph:
 
         return paths
 
-    _REPORT_HTML = r'''<!DOCTYPE html>
-<html lang="zh-CN">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>__TITLE__</title>
-<style>
-:root{font-family:Inter,"Segoe UI","Microsoft YaHei",sans-serif;color:#233047;background:#f5f7fa;font-synthesis:none;--line:#e3e8ee;--muted:#7c8797;--accent:#087b75}
-*{box-sizing:border-box}body{margin:0;height:100vh;overflow:hidden}button,input,select{font:inherit}button{cursor:pointer}button:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid #0c9489;outline-offset:3px}button{color:inherit}a{color:inherit;text-decoration:none}
-.app{--layers-width:252px;--details-width:300px;position:relative;height:100%;display:grid;grid-template-rows:minmax(0,1fr)}.plain{border:1px solid var(--line);border-radius:6px;background:#fff;font-size:12px;padding:7px 11px;display:inline-flex;align-items:center;justify-content:center;gap:6px}.plain:hover{background:#f4f7f9}.plain svg{width:15px;height:15px}
-.workspace{display:grid;grid-template-columns:var(--layers-width) minmax(0,1fr) var(--details-width);grid-template-rows:minmax(0,1fr);min-height:0}.sidebar,.inspector{background:#fff;min-height:0;display:flex;flex-direction:column;z-index:3}.sidebar{grid-column:1;border-right:1px solid var(--line)}.inspector{grid-column:3;border-left:1px solid var(--line);overflow:auto}.side-top{padding:16px 16px 14px}.section-title{display:flex;align-items:center;justify-content:space-between;height:32px;padding-left:80px;gap:6px;white-space:nowrap;font-size:13px;font-weight:650}.count{flex-shrink:0;font-size:10px;background:#f0f3f7;color:#64748b;border-radius:4px;padding:2px 4px;font-weight:500}.search{position:relative;margin-top:15px}.search svg{width:15px;height:15px;position:absolute;left:10px;top:11px;color:#95a1b0}.search input{width:100%;height:36px;padding:0 10px 0 32px;border:1px solid #dde4eb;border-radius:6px;background:#fafbfd;font-size:12px;color:#28394c}.search input::placeholder{color:#99a3b0}.sort-row{display:flex;align-items:center;justify-content:space-between;padding:0 16px 12px;font-size:10px;color:#99a3b0}.sort-row select{border:0;background:transparent;color:#778499;max-width:140px;font-size:10px;cursor:pointer}.layer-list{overflow:auto;flex:1;padding:0 9px 12px}.layer{border:1px solid transparent;background:#fff;width:100%;text-align:left;border-radius:7px;padding:10px 9px;margin-bottom:3px;display:grid;grid-template-columns:21px 1fr;gap:6px}.layer:hover{background:#f7f9fb}.layer.selected{border-color:#bfdbd6;background:#edf5f3}.layer-index{font:10px ui-monospace,Consolas,monospace;color:#a2acb8;padding-top:2px}.layer-title{font-size:12px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:168px}.layer-op{font-size:10px;color:#95a0af;margin-top:4px}.layer-bottom{display:flex;gap:9px;margin-top:9px;font:10px ui-monospace,Consolas,monospace;color:#7d8a9d}.layer-bottom .label{font-size:9px;color:#a0a9b5;margin-right:3px}.dot{width:5px;height:5px;display:inline-block;border-radius:50%;background:#66a78c;vertical-align:middle;margin-right:4px}.dot.missing{background:#b8c0ca}.empty{padding:25px 8px;color:#8b96a5;font-size:12px;text-align:center}.side-foot{border-top:1px solid var(--line);font-size:10px;line-height:1.7;color:#98a3b2;padding:12px 17px}.coverage{height:3px;background:#edf1f5;border-radius:2px;margin-top:7px;overflow:hidden}.coverage i{display:block;height:100%;background:#8ab6a9}
-.canvas{grid-column:2;min-width:0;position:relative;overflow:hidden;background:#f5f7fa}.canvas>svg{width:100%;height:100%;display:block;touch-action:none;user-select:none;cursor:grab}.canvas>svg image.node{cursor:pointer}.canvas-empty{position:absolute;left:0;right:0;top:45%;text-align:center;font-size:13px;color:#8d99aa;pointer-events:none}.canvas-caption{min-width:0;font-size:10px;color:#94a0b1}.canvas-caption h1{margin:0 0 6px;color:#34465c;font-size:14px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.view-controls{position:absolute;left:18px;bottom:18px;display:flex;gap:0;border:1px solid #dce3ea;border-radius:7px;box-shadow:0 3px 14px #21334c08;background:#fff;padding:3px;align-items:center}.view-controls button{width:31px;height:29px;background:#fff;border:0;font-size:17px;border-radius:4px;display:grid;place-items:center}.view-controls button:hover{background:#eef3f5}.view-controls output{min-width:47px;text-align:center;color:#68778a;font:10px ui-monospace,Consolas,monospace}.view-controls .separator{height:15px;width:1px;background:#e4e9ef;margin:0 4px}.view-controls svg{width:15px;height:15px}.map{position:absolute;bottom:18px;right:18px;width:110px;height:220px;border:1px solid #dce3ea;border-radius:7px;background:#fffffff2;box-shadow:0 3px 14px #21334c05;padding:7px;cursor:crosshair;touch-action:none;user-select:none}.map.dragging{cursor:grabbing}.map svg{display:block;width:100%;height:100%;overflow:hidden}.map rect.viewport{fill:#197e7510;stroke:#459388;stroke-width:1.3;vector-effect:non-scaling-stroke}.canvas-key{position:absolute;bottom:64px;left:18px;color:#8d99aa;font-size:10px;pointer-events:none}
-.inspect-header{padding:20px 19px 17px;border-bottom:1px solid var(--line)}.inspect-kicker{font-size:12px;line-height:24px;color:#7e8a9c;margin-bottom:12px}.inspect-heading{display:flex;align-items:center;justify-content:space-between;gap:8px}.op-badge{border-radius:4px;background:#edf1f8;color:#577193;padding:4px 7px;font-size:10px;font-weight:650}.copy{border:0;background:transparent;color:#97a3b3;padding:4px;display:grid;place-items:center}.copy svg{width:15px;height:15px}.full-name{font:12px/1.65 ui-monospace,Consolas,"Microsoft YaHei",monospace;word-break:break-all;margin-top:13px;color:#34465c}.inspect-section{padding:19px;border-bottom:1px solid var(--line)}.small-title{margin:0 0 12px;color:#7e8a9c;font-size:10px;font-weight:600;letter-spacing:.5px}.metrics{width:100%;border-collapse:collapse;font-size:11px}.metrics th{color:#96a1b1;font-size:10px;font-weight:400;padding:0 0 11px;text-align:right}.metrics th:first-child,.metrics td:first-child{text-align:left}.metrics td{padding:10px 0;border-top:1px solid #f0f3f6;text-align:right;font:11px ui-monospace,Consolas,monospace;color:#506176}.metrics td:first-child{font-family:inherit;font-size:11px;color:#758297}.metrics td.missing{font-size:10px;color:#a6afbb}.relation{display:block;text-align:left;border:1px solid #e8edf2;width:100%;background:#fbfcfd;border-radius:5px;color:#69788b;padding:8px;margin:6px 0;font:10px/1.6 ui-monospace,Consolas,monospace;overflow-wrap:anywhere}.relation:hover{background:#eff5f3;border-color:#c9ddd8}.relation-head{display:flex;justify-content:space-between;font-size:10px;color:#9aa4b3;margin-top:11px}.legend-scale+.legend-scale{margin-top:18px}.legend-heading{display:flex;justify-content:space-between;align-items:center;font-size:11px;color:#68788d}.legend-heading small{font-size:9px;color:#98a3b1}.legend-bar{height:7px;border-radius:5px;background:linear-gradient(to right,#ff4500 0%,#ffd700 50%,#3cb371 100%);margin-top:9px}.legend-euc .legend-bar{background:linear-gradient(to right,#3cb371 0%,#ffd700 25%,#ff4500 50%,#ff4500 100%)}
-.legend-numbers{position:relative;height:14px;color:#8d99aa;font:9px ui-monospace,Consolas,monospace;margin-top:6px}.legend-numbers span{position:absolute;top:0;white-space:nowrap;transform:translateX(-50%)}.legend-numbers span:first-child{transform:none}.legend-numbers span:last-child{transform:translateX(-100%)}.legend-scale.single-value .legend-numbers span{left:0!important;transform:none}.legend-text{font-size:10px;line-height:1.85;color:#8d99aa;margin:8px 0 0}
-.legend-key{display:flex;gap:8px;align-items:center;color:#8795a8;font-size:10px;margin-top:12px}.legend-node{display:inline-flex;overflow:hidden;border-radius:3px;border-top:3px solid #577193}.legend-node i{font:8px/15px ui-monospace,Consolas,monospace;padding:0 5px;background:#3cb371;color:#17251f}.legend-node i+i{background:#ffd700}.legend-missing{width:12px;height:12px;background:#b0b0b0;border-radius:3px}
-.tensor-name{margin-top:8px;font:10px/1.6 ui-monospace,Consolas,monospace;color:#8d99aa;overflow-wrap:anywhere}
-.tensor-name:not([hidden]){display:grid;grid-template-columns:max-content minmax(0,1fr);gap:6px}.tensor-name>span:first-child{white-space:nowrap}
-.toast{position:fixed;left:50%;bottom:53px;transform:translateX(-50%);background:#213a43;color:white;font-size:11px;padding:8px 14px;border-radius:6px;display:none;z-index:20}.panel-btn{position:absolute;top:16px;z-index:5}.layers-btn{left:16px}.app.hide-layers .canvas-head{left:104px}.details-btn{right:16px}.app.hide-layers{--layers-width:0px}.app.hide-details{--details-width:0px}.app.hide-layers .sidebar,.app.hide-details .inspector{display:none}
-@media(max-width:1150px){.app{--layers-width:222px;--details-width:272px}.layer-title{max-width:144px}}
-@media(max-width:900px){.app{--layers-width:210px;--details-width:0px}.inspector{position:absolute;top:0;right:0;bottom:0;width:272px;box-shadow:-10px 0 40px #1c31400d}.layer-title{max-width:132px}}
-@media(max-width:600px){.app{--layers-width:0px}.sidebar{position:absolute;top:0;left:0;bottom:0;width:252px;box-shadow:10px 0 40px #1c31400d}.layer-title{max-width:168px}.canvas-caption h1{font-size:12px}.map{width:90px;height:180px}}
-
-.canvas-head{position:absolute;top:18px;left:19px;right:18px;display:grid;grid-template-columns:minmax(0,1fr) minmax(0,42%);gap:18px;pointer-events:none;z-index:2}
-.canvas-status{min-width:0;display:flex;flex-direction:column;gap:6px;text-align:right;color:#8d99aa;font-size:10px;line-height:1.5}.canvas-status>span{overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
-.app.hide-details .canvas-head{right:104px}.canvas-key{display:flex;flex-direction:column;gap:5px;line-height:1.5}.canvas-key kbd{border:1px solid #dce3ea;border-radius:3px;padding:1px 4px;font:9px ui-monospace,Consolas,monospace;background:#f9fafb}
-.dir-tabs{display:flex;align-items:center;gap:4px;min-width:0;overflow:hidden}.dir-sep{flex-shrink:0;width:1px;height:12px;background:#e3e8ee;border-radius:1px}.dir-tab{border:0;background:none;padding:0;font-size:9.5px;font-weight:600;color:#8d99aa;white-space:nowrap;position:relative;height:32px;line-height:32px}.dir-tab:hover{color:#0c9489}.dir-tab.active{color:#233047;font-weight:700}.dir-tab.active::after{content:"";position:absolute;left:0;right:0;bottom:7px;height:2px;border-radius:1px;background:#0c9489}.dir-tab .short{display:none}.section-title .count{display:inline-flex;align-items:center;height:20px;font-size:9px;padding:0 4px}
-.io-list{overflow:auto;flex:1;padding:0 9px 12px}.io-list[hidden],.layer-list[hidden],.sort-row[hidden]{display:none}
-.io-section{display:flex;align-items:center;justify-content:space-between;padding:12px 5px 7px;font-size:10px;font-weight:600;color:#7e8a9c;letter-spacing:.5px}.io-section:first-child{padding-top:1px}
-.io-card{display:block;width:100%;text-align:left;border:1px solid #e8edf2;background:#fbfcfd;border-radius:7px;color:#34465c;padding:9px 10px;margin-bottom:5px}.io-card:hover{background:#f3f8f7;border-color:#c9ddd8}.io-card.selected{border-color:#bfdbd6;background:#edf5f3}.io-card:disabled{opacity:.55;cursor:default;background:#fbfcfd;border-color:#edf1f5}
-.io-row{display:flex;align-items:baseline;gap:7px;min-width:0}.io-row+.io-row{margin-top:3px}
-.io-key{flex-shrink:0;width:28px;font-size:9px;color:#9aa5b4}
-.io-name{flex:1;min-width:0;font:11px ui-monospace,Consolas,"Microsoft YaHei",monospace;color:#28394c;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.io-tensor{flex:1;min-width:0;font:9.5px ui-monospace,Consolas,monospace;color:#8d99aa;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.io-metrics{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:4px 8px;margin-top:8px;padding-top:7px;border-top:1px solid #eef2f5}
-.io-metric{display:flex;align-items:center;gap:4px;min-width:0;font:9.5px ui-monospace,Consolas,monospace;color:#506176}
-.io-metric em{font-style:normal;font-size:9px;color:#95a0af;white-space:nowrap}.io-metric b{font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.io-metric.single b{font-weight:400;color:#7d8a9d}
-.io-swatch{width:9px;height:9px;border-radius:2px;flex-shrink:0}
-@media(max-width:1150px){.section-title .count{display:none}}
-@media(max-width:900px){.dir-tab{font-size:10px}.dir-tab .full{display:none}.dir-tab .short{display:inline}}
-</style>
-</head>
-<body>
-<div class="app" id="app">
-  <button class="plain panel-btn layers-btn" id="toggle-layers" aria-label="显示或隐藏层列表" aria-expanded="true" aria-controls="layer-sidebar"><span id="layers-label">收起列表</span></button>
-  <button class="plain panel-btn details-btn" id="toggle-details" aria-label="显示或隐藏层详情" aria-expanded="true" aria-controls="layer-inspector"><span id="details-label">收起详情</span></button>
-  <div class="workspace">
-    <aside class="sidebar" id="layer-sidebar" aria-label="层列表">
-      <div class="side-top"><div class="section-title"><div class="dir-tabs" role="tablist" aria-label="侧栏目录"><button class="dir-tab active" id="tab-layers" role="tab" aria-selected="true" aria-controls="layer-list"><span class="full">层目录</span><span class="short">层</span></button><span class="dir-sep" aria-hidden="true"></span><button class="dir-tab" id="tab-io" role="tab" aria-selected="false" aria-controls="io-list"><span class="full">输入输出目录</span><span class="short">输入输出</span></button></div><span class="count" id="layer-count"></span></div>
-        <div class="search"><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="8.5" cy="8.5" r="5.5"/><path d="m13 13 4 4"/></svg><input id="search" type="search" autocomplete="off" aria-label="搜索层名、张量或算子" placeholder="搜索层名、张量或算子…"></div>
-      </div>
-      <div class="sort-row" id="sort-row"><span>S 单层 · E 累计</span><select id="sort" aria-label="层列表排序"><option value="order">计算图顺序</option><option value="entire_cos">累计 cos 升序</option><option value="single_cos">单层 cos 升序</option></select></div>
-      <div class="layer-list" id="layer-list"></div>
-      <div class="io-list" id="io-list" role="tabpanel" hidden></div>
-      <div class="side-foot"><span id="coverage"></span><div class="coverage"><i id="coverage-bar"></i></div></div>
-    </aside>
-    <main class="canvas" aria-label="计算图画布">
-      <div class="canvas-head"><div class="canvas-caption"><h1 id="model-title"></h1><span id="source-note">点击节点查看完整指标</span></div><div class="canvas-status"><span id="graph-count"></span><span id="selection-status"></span></div></div><div class="canvas-key"><span><kbd>W A S D</kbd> 平移画布</span><span>滚轮缩放 · 拖拽平移</span></div>
-      __SVG__<div class="canvas-empty" id="canvas-empty" hidden>暂无计算图节点</div>
-      <div class="view-controls"><button id="zoom-out" aria-label="缩小">−</button><output id="zoom-value">100%</output><button id="zoom-in" aria-label="放大">+</button><span class="separator"></span><button id="fit" aria-label="还原视图"><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M7 3H3v4m10-4h4v4M3 13v4h4m10-4v4h-4"/></svg></button></div>
-      <div class="map" id="map" title="点击定位，拖动平移画布"><svg id="map-svg" aria-label="全图缩略图"></svg></div>
-    </main>
-    <aside class="inspector" id="layer-inspector" aria-label="选中层详情">
-      <div class="inspect-header"><div class="inspect-kicker">层详情</div><div class="inspect-heading"><span class="op-badge" id="detail-op"></span><button class="copy" id="copy-name" aria-label="复制完整层名" title="复制完整层名"><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.4"><rect x="7" y="7" width="10" height="11" rx="1.5"/><path d="M13 7V3H3v11h4"/></svg></button></div><div class="full-name" id="detail-name"></div><div class="tensor-name" id="detail-tensor" hidden><span>输出张量：</span><span id="detail-tensor-value"></span></div></div>
-      <div class="inspect-section"><h2 class="small-title">精度指标</h2><table class="metrics"><thead><tr><th>指标</th><th>单层 single</th><th>累计 entire</th></tr></thead><tbody id="metric-rows"></tbody></table></div>
-      <div class="inspect-section"><h2 class="small-title">相邻层</h2><div id="relations"></div></div>
-      <div class="inspect-section"><h2 class="small-title">图例</h2>
-        <div class="legend-scale" id="cos-legend"><div class="legend-heading"><span>累计 cos</span><small>越大越接近参考值</small></div><div class="legend-bar"></div><div class="legend-numbers"><span style="left:0">≤0.80</span><span style="left:50%">0.90</span><span style="left:100%">1.00</span></div></div>
-        <div class="legend-scale legend-euc" id="euc-legend"><div class="legend-heading"><span>累计 euc</span><small>本图范围 · 越小越接近参考值</small></div><div class="legend-bar"></div><div class="legend-numbers" id="euc-ticks"></div></div>
-        <div class="legend-key"><span class="legend-node"><i>cos</i><i>euc</i></span><span>累计：大字色块 · 单层：下方小字</span></div>
-        <div class="legend-key"><span class="legend-missing"></span><span>未提供</span></div>
-      </div>
-    </aside>
-  </div>
-</div>
-<div class="toast" id="toast" role="status"></div>
-<script>
-const payload = __PAYLOAD__;
-const rows=payload.rows, layers=rows.filter(row=>!row.terminal), svg=document.getElementById('svg');
-const io=payload.io||{inputs:[],outputs:[]};let dirMode='layers';
-const $=id=>document.getElementById(id), ns=svg.namespaceURI;
-let selected=layers[0]||rows[0], baseView;
-const number=value=>value==null?'未提供':Number(value).toPrecision(6);
-const short=value=>value.split('/').filter(Boolean).slice(-2).join(' / ');
-const layerName=row=>row?.display_name||row?.layer_name||'';
-const byName=new Map(rows.map(row=>[row.layer_name,row]));
-const layerOrder=new Map(layers.map((row,index)=>[row,index+1])),layerButtons=new Map(); // 筛选、排序沿用原始层号。
-const nodes=[...svg.querySelectorAll('image.node')],nodeByRow=new Map(nodes.map(node=>[rows[Number(node.dataset.i)],node]));
-function text(tag,value,cls){const element=document.createElement(tag);element.textContent=value;if(cls)element.className=cls;return element;}
-function compact(value){const [mantissa,exponent]=Number(value.toPrecision(4)).toString().split('e');return mantissa+(mantissa.includes('.')?'':'.0')+(exponent===undefined?'':`e${exponent}`);}
-function metric5(value){if(value==null)return '未提供';const [mantissa,exponent]=Number(value.toPrecision(5)).toString().split('e');return mantissa+(exponent===undefined?'':`e${exponent}`);}
-function cosColor(cos){
-  if(cos==null)return '#b0b0b0';
-  let t=Math.max(0,Math.min(1,(cos-0.8)/0.2));
-  if(t<0.5){const k=t/0.5;return `rgb(255,${Math.trunc(69+(215-69)*k)},0)`;}
-  const k=(t-0.5)/0.5;return `rgb(${Math.trunc(255+(60-255)*k)},${Math.trunc(215+(179-215)*k)},${Math.trunc(113*k)})`;
-}
-function eucColor(euc){
-  if(euc==null)return '#b0b0b0';
-  const [eucMin,eucMax]=payload.euc_range,span=eucMax-eucMin;
-  const t=span<=0?0:Math.max(0,Math.min(1,(euc-eucMin)/span));
-  return cosColor(1-t*0.4);
-}
-const view=()=>svg.getAttribute('viewBox').split(/[ ,]+/).map(Number);
-function setView(next){svg.setAttribute('viewBox',next.join(' '));syncView();}
-function syncView(){
-  const current=view(),box=$('map-svg').querySelector('.viewport');
-  $('zoom-value').textContent=`${Math.round(baseView[2]/current[2]*100)}%`;
-  if(box)['x','y','width','height'].forEach((key,index)=>box.setAttribute(key,current[index]));
-}
-function point(element,event){return new DOMPoint(event.clientX,event.clientY).matrixTransform(element.getScreenCTM().inverse());}
-function zoomAt(x,y,factor){const current=view();setView([x+(current[0]-x)*factor,y+(current[1]-y)*factor,current[2]*factor,current[3]*factor]);}
-function renderList(){
-  const query=$('search').value.toLowerCase().trim(),sort=$('sort').value;
-  let list=layers.filter(row=>!query||`${layerName(row)} ${row.tensor_name||''} ${row.layer_name} ${row.op_type}`.toLowerCase().includes(query));
-  if(sort!=='order')list=list.slice().sort((a,b)=>(a[sort]??Infinity)-(b[sort]??Infinity));
-  layerButtons.clear();$('layer-list').replaceChildren();$('layer-count').textContent=`${list.length}/${layers.length}`;
-  for(const row of list){
-    const button=text('button','','layer'+(row===selected?' selected':''));button.title=layerName(row)+(row.tensor_name?`\n输出张量：${row.tensor_name}`:'');
-    button.append(text('span',String(layerOrder.get(row)).padStart(2,'0'),'layer-index'));
-    const content=text('div','');content.append(text('div',short(layerName(row)),'layer-title'),text('div',row.op_type,'layer-op'));
-    const metrics=text('div','','layer-bottom');
-    for(const [label,value] of [['S',row.single_cos],['E',row.entire_cos]]){
-      const item=text('span','');item.append(text('i','','dot'+(value==null?' missing':'')),text('span',label,'label'),text('span',value==null?'—':value.toFixed(4)));metrics.append(item);
-    }
-    content.append(metrics);button.append(content);button.onclick=()=>choose(row,true);layerButtons.set(row,button);$('layer-list').append(button);
-  }
-  if(!list.length)$('layer-list').append(text('div',layers.length?'没有匹配的层':'暂无分析层','empty'));
-}
-function ioSignature(entry){
-  const shape=entry.shape&&entry.shape.length?'['+entry.shape.map(dim=>dim==null?'?':dim).join(',')+']':'';
-  if(!entry.dtype&&!shape)return '—';
-  return (entry.dtype||'')+shape;
-}
-function ioRow(label,value,cls){
-  const row=text('div','','io-row');row.append(text('span',label,'io-key'),text('span',value,cls));return row;
-}
-function ioMetric(label,value,color,single){
-  const item=text('span','','io-metric'+(single?' single':''));
-  item.append(text('em',label),text('b',metric5(value)));
-  if(color){const swatch=text('i','','io-swatch');swatch.style.background=color;item.append(swatch);}
-  return item;
-}
-function ioCard(entry,kind){
-  const signature=ioSignature(entry),card=text('button','','io-card');card.type='button';card.dataset.node=entry.node||'';
-  card.title=entry.name+(entry.tensor&&entry.tensor!==entry.name?`\n张量：${entry.tensor}`:'')+`\n${signature}`;
-  card.append(ioRow('name',entry.name,'io-name'),ioRow('tensor',signature,'io-tensor'));
-  const target=entry.node?byName.get(entry.node):null;
-  if(kind==='out'){
-    const metrics=text('div','','io-metrics');
-    if(target){
-      metrics.append(ioMetric('E cos',target.entire_cos,cosColor(target.entire_cos),false),
-                     ioMetric('E euc',target.entire_euc,eucColor(target.entire_euc),false),
-                     ioMetric('S cos',target.single_cos,null,true),
-                     ioMetric('S euc',target.single_euc,null,true));
-    }else{
-      metrics.append(text('span','精度不可用','io-metric single'));
-    }
-    card.append(metrics);
-  }
-  if(!target){
-    card.disabled=true;card.title+='\n（该张量未出现在分析图中，无法跳转）';
-  }else{
-    card.onclick=()=>choose(target,true);
-    if(target===selected)card.classList.add('selected');
-  }
-  return card;
-}
-function renderIO(){
-  const query=$('search').value.toLowerCase().trim(),list=$('io-list');
-  list.replaceChildren();
-  for(const [label,entries,kind] of [['输入',io.inputs,'in'],['输出',io.outputs,'out']]){
-    const matched=entries.filter(entry=>!query||`${entry.name} ${entry.tensor||''} ${ioSignature(entry)}`.toLowerCase().includes(query));
-    if(!matched.length)continue;
-    const head=text('div','','io-section');head.append(text('span',label),text('span',String(matched.length),'count'));list.append(head);
-    for(const entry of matched)list.append(ioCard(entry,kind));
-  }
-  if(!list.childElementCount)list.append(text('div',query?'没有匹配的输入/输出':'暂无输入/输出信息','empty'));
-  $('layer-count').textContent=`${io.inputs.length}·${io.outputs.length}`;
-  updateFoot();
-}
-function setDirMode(mode){
-  dirMode=mode;
-  const layersMode=mode==='layers';
-  $('tab-layers').classList.toggle('active',layersMode);$('tab-io').classList.toggle('active',!layersMode);
-  $('tab-layers').setAttribute('aria-selected',String(layersMode));$('tab-io').setAttribute('aria-selected',String(!layersMode));
-  $('layer-list').hidden=!layersMode;$('io-list').hidden=layersMode;$('sort-row').hidden=!layersMode;
-  $('search').placeholder=layersMode?'搜索层名、张量或算子…':'搜索输入/输出名或张量…';
-  if(layersMode)renderList();else renderIO();
-  updateFoot();
-}
-function choose(row,focus=false){
-  if(!row)return;
-  layerButtons.get(selected)?.classList.remove('selected');selected=row;layerButtons.get(row)?.classList.add('selected');
-  $('detail-name').textContent=layerName(row);$('detail-op').textContent=row.op_type;
-  $('detail-tensor').hidden=!row.tensor_name||row.tensor_name===layerName(row);$('detail-tensor-value').textContent=row.tensor_name||'';
-  $('selection-status').textContent=`已选中 ${short(layerName(row))}`;$('metric-rows').replaceChildren();
-  for(const [label,single,entire] of [['Cosine','single_cos','entire_cos'],['Euclidean','single_euc','entire_euc']]){
-    const tr=document.createElement('tr');tr.append(text('td',label));
-    for(const key of [single,entire])tr.append(text('td',number(row[key]),row[key]==null?'missing':''));$('metric-rows').append(tr);
-  }
-  if(row.entire_mse!=null){const tr=document.createElement('tr');tr.append(text('td','MSE'),text('td','—','missing'),text('td',number(row.entire_mse)));$('metric-rows').append(tr);}
-  $('relations').replaceChildren();
-  for(const [label,names] of [['上游',row.parents],['下游',row.children]]){
-    const head=text('div','','relation-head');head.append(text('span',label),text('span',String(names.length)));$('relations').append(head);
-    for(const name of names){const target=byName.get(name),display=layerName(target)||name,button=text('button',short(display),'relation');button.title=display+'\n'+(target?.tensor_name||name);button.onclick=()=>choose(target,true);$('relations').append(button);}
-    if(!names.length)$('relations').append(text('div','—','legend-text'));
-  }
-  svg.querySelector('#selected-outline')?.remove();
-  const node=nodeByRow.get(row);
-  if(node){
-    const box=node.getBBox(),outline=document.createElementNS(ns,'rect');
-    Object.entries({id:'selected-outline',x:box.x-4,y:box.y-4,width:box.width+8,height:box.height+8,rx:15,fill:'none',stroke:'#0c6f70','stroke-width':2,'pointer-events':'none'}).forEach(([key,value])=>outline.setAttribute(key,value));svg.append(outline);
-    if(focus){const current=view();setView([box.x+box.width/2-current[2]/2,box.y+box.height/2-current[3]/2,current[2],current[3]]);}
-  }
-  $('io-list').querySelectorAll('.io-card').forEach(card=>card.classList.toggle('selected',card.dataset.node===row.layer_name));
-}
-function setPanel(name,open){
-  $('app').classList.toggle(`hide-${name}`,!open);$(`toggle-${name}`).setAttribute('aria-expanded',String(open));
-  $(`${name}-label`).textContent=(open?'收起':'展开')+(name==='layers'?'列表':'详情');
-}
-['layers','details'].forEach(name=>$(`toggle-${name}`).onclick=()=>setPanel(name,$('app').classList.contains(`hide-${name}`)));
-$('tab-layers').onclick=()=>setDirMode('layers');$('tab-io').onclick=()=>setDirMode('io');
-setPanel('layers',window.innerWidth>600);setPanel('details',window.innerWidth>900);
-$('model-title').textContent=payload.title;$('model-title').title=payload.title;
-$('graph-count').textContent=`${rows.length} 个节点 · ${payload.edges} 条连接`;
-const covered=layers.filter(row=>row.single_cos!=null).length;
-function updateFoot(){
-  if(dirMode==='io'){
-    const withAcc=io.outputs.filter(entry=>{const row=entry.node?byName.get(entry.node):null;return row&&row.entire_cos!=null;}).length;
-    $('coverage').textContent=`输入 ${io.inputs.length} · 输出 ${io.outputs.length} · 精度覆盖 ${withAcc} / ${io.outputs.length}`;
-    $('coverage-bar').style.width=`${withAcc/Math.max(io.outputs.length,1)*100}%`;
-  }else{
-    $('coverage').textContent=`单层指标覆盖 ${covered} / ${layers.length} 层`;
-    $('coverage-bar').style.width=`${covered/Math.max(layers.length,1)*100}%`;
-  }
-}
-updateFoot();
-const [eucMin,eucMax]=payload.euc_range,eucSpan=eucMax-eucMin;
-const hasEuc=rows.some(row=>Number.isFinite(row.entire_euc));
-if(!hasEuc||eucSpan===0){
-  $('euc-legend').classList.add('single-value');$('euc-legend').querySelector('.legend-bar').style.background=hasEuc?'#3cb371':'#b0b0b0';
-  $('euc-ticks').append(text('span',hasEuc?compact(eucMin):'未提供'));
-}else for(const fraction of [0,.25,.5,1]){
-  const tick=text('span',compact(eucMin+fraction*eucSpan));tick.style.left=`${fraction*100}%`;tick.title=number(eucMin+fraction*eucSpan);$('euc-ticks').append(tick);
-}
-const [minX,maxX,minY,maxY]=payload.bounds,figureH=maxY-minY||1,ratio=svg.clientWidth/Math.max(svg.clientHeight,1);
-// 小图适配全图；长图保留局部初始视图。
-const initialH=rows.length<=12?Math.max(figureH+70,(maxX-minX+70)/ratio):figureH/10;
-baseView=[(minX+maxX-initialH*ratio)/2,rows.length<=12?(minY+maxY-initialH)/2:minY-initialH*.1,initialH*ratio,initialH];
-svg.setAttribute('viewBox',baseView.join(' '));
-const mini=$('map-svg');
-let bounds=[minX-30,minY-30,maxX-minX+60,maxY-minY+60];
-if(rows.length<=12){const left=Math.min(bounds[0],baseView[0])-20,top=Math.min(bounds[1],baseView[1])-20;bounds=[left,top,Math.max(bounds[0]+bounds[2],baseView[0]+baseView[2])+20-left,Math.max(bounds[1]+bounds[3],baseView[1]+baseView[3])+20-top];}
-mini.setAttribute('viewBox',bounds.join(' '));
-for(const node of nodes){const box=document.createElementNS(ns,'rect');for(const key of ['x','y','width','height'])box.setAttribute(key,node.getAttribute(key));box.setAttribute('rx',10);box.setAttribute('fill','#bdccd5');mini.append(box);}
-const viewport=document.createElementNS(ns,'rect');viewport.classList.add('viewport');mini.append(viewport);syncView();
-let mapDrag;
-const map=$('map');
-function moveMap(event){const p=point(mini,event);setView([p.x-mapDrag.x,p.y-mapDrag.y,mapDrag.w,mapDrag.h]);}
-map.onpointerdown=event=>{
-  if(event.button!==0||!event.isPrimary||mapDrag)return;
-  const p=point(mini,event),current=view(),inside=p.x>=current[0]&&p.x<=current[0]+current[2]&&p.y>=current[1]&&p.y<=current[1]+current[3];
-  mapDrag={id:event.pointerId,x:inside?p.x-current[0]:current[2]/2,y:inside?p.y-current[1]:current[3]/2,w:current[2],h:current[3]};
-  map.setPointerCapture(event.pointerId);map.classList.add('dragging');if(!inside)moveMap(event);event.preventDefault();
-};
-map.onpointermove=event=>{if(mapDrag?.id===event.pointerId){moveMap(event);event.preventDefault();}};
-function endMap(event){if(mapDrag?.id!==event.pointerId)return;mapDrag=null;map.classList.remove('dragging');if(map.hasPointerCapture(event.pointerId))map.releasePointerCapture(event.pointerId);}
-['pointerup','pointercancel','lostpointercapture'].forEach(type=>map.addEventListener(type,endMap));
-svg.addEventListener('wheel',event=>{event.preventDefault();const p=point(svg,event);zoomAt(p.x,p.y,event.deltaY>0?1.15:1/1.15);},{passive:false});
-const pointers=new Map();let pan,pinch,moved=false,pressedNode;
-const distance=()=>{const [a,b]=[...pointers.values()];return Math.hypot(a.x-b.x,a.y-b.y);};
-function startPan(){const p=[...pointers.values()][0];pan={x:p.x,y:p.y,view:view(),inverse:svg.getScreenCTM().inverse()};}
-svg.onpointerdown=event=>{
-  if(event.pointerType==='mouse'&&event.button!==0)return;
-  svg.focus({preventScroll:true});
-  if(!pointers.size)pressedNode=event.target.getAttribute('data-i');
-  pointers.set(event.pointerId,{x:event.clientX,y:event.clientY});svg.setPointerCapture(event.pointerId);
-  if(pointers.size===1){moved=false;startPan();svg.style.cursor='grabbing';}
-  else if(pointers.size===2){pinch=distance();pan=null;moved=true;}event.preventDefault();
-};
-svg.onpointermove=event=>{
-  if(!pointers.has(event.pointerId))return;pointers.set(event.pointerId,{x:event.clientX,y:event.clientY});
-  if(pointers.size===2){const d=distance(),[a,b]=[...pointers.values()],p=point(svg,{clientX:(a.x+b.x)/2,clientY:(a.y+b.y)/2});if(d>0&&pinch>0)zoomAt(p.x,p.y,pinch/d);pinch=d;return;}
-  if(pan){const delta=new DOMPoint(event.clientX-pan.x,event.clientY-pan.y).matrixTransform(new DOMMatrix([pan.inverse.a,pan.inverse.b,pan.inverse.c,pan.inverse.d,0,0]));if(Math.hypot(event.clientX-pan.x,event.clientY-pan.y)>4)moved=true;setView([pan.view[0]-delta.x,pan.view[1]-delta.y,pan.view[2],pan.view[3]]);}
-};
-function endPointer(event){
-  const clicked=event.type==='pointerup'&&!moved&&pointers.size===1?pressedNode:null;
-  if(!pointers.delete(event.pointerId))return;pinch=null;if(pointers.size===1)startPan();else{pan=null;svg.style.cursor='grab';}
-  if(svg.hasPointerCapture(event.pointerId))svg.releasePointerCapture(event.pointerId);
-  if(clicked!=null)choose(rows[Number(clicked)]);
-}
-['pointerup','pointercancel','lostpointercapture'].forEach(type=>svg.addEventListener(type,endPointer));
-const pressed=new Set(),editing=target=>target instanceof Element&&!!target.closest('input,select,textarea,[contenteditable="true"]');
-window.addEventListener('keydown',event=>{if(editing(event.target)||event.ctrlKey||event.metaKey||event.altKey)return;const key=event.key.toLowerCase();if('wasd'.includes(key)&&key.length===1){pressed.add(key);event.preventDefault();}});
-window.addEventListener('keyup',event=>pressed.delete(event.key.toLowerCase()));
-window.addEventListener('blur',()=>pressed.clear());document.addEventListener('focusin',event=>{if(editing(event.target))pressed.clear();});
-function animate(){if(pressed.size){const current=view(),dx=(pressed.has('d')-pressed.has('a'))*payload.pan_speed,dy=(pressed.has('s')-pressed.has('w'))*payload.pan_speed;setView([current[0]+dx,current[1]+dy,current[2],current[3]]);}requestAnimationFrame(animate);}animate();
-$('search').oninput=()=>{if(dirMode==='layers')renderList();else renderIO();};$('sort').onchange=renderList;$('fit').onclick=()=>setView(baseView.slice());
-for(const [id,factor] of [['zoom-in',1/1.15],['zoom-out',1.15]])$(id).onclick=()=>{const current=view();zoomAt(current[0]+current[2]/2,current[1]+current[3]/2,factor);};
-$('copy-name').disabled=!selected;
-$('copy-name').onclick=async()=>{
-  if(!selected)return;
-  try{await navigator.clipboard.writeText(layerName(selected));$('toast').textContent='完整层名已复制';}
-  catch{const range=document.createRange();range.selectNodeContents($('detail-name'));window.getSelection().removeAllRanges();window.getSelection().addRange(range);$('toast').textContent='已选中层名，可按 Ctrl+C 复制';}
-  $('toast').style.display='block';setTimeout(()=>$('toast').style.display='none',1800);
-};
-renderList();choose(selected);
-if(!rows.length){$('canvas-empty').hidden=false;$('detail-name').textContent='未选择层';}
-
-</script>
-</body>
-</html>'''
-
     def render(self, show:bool=True) -> str:
-        """生成单文件交互报告，节点布局及连接路径保持原有算法。"""
+        """
+        生成单文件交互报告，节点布局及连接路径保持原有算法。
+        """
 
         layout = self._layout_engine()
         real_pos, dummy_pos, edge_routes = {}, {}, {}
+
         if self.layer_row:
             depth = layout._layers()
+
             if depth:
                 real_pos, dummy_pos, edge_routes, _ = layout._compute_layout(depth)
 
@@ -2239,8 +1950,11 @@ if(!rows.length){$('canvas-empty').hidden=false;$('detail-name').textContent='�
         node_w, node_h = self.NODE_WIDTH, self.NODE_HEIGHT
         all_xs = [p[0] for p in real_pos.values()] + [p[0] for p in dummy_pos.values()]
         all_ys = [p[1] for p in real_pos.values()] + [p[1] for p in dummy_pos.values()]
-        bounds = [min(all_xs, default=0)-node_w/2, max(all_xs, default=0)+node_w/2,
-                  min(all_ys, default=0)-node_h/2, max(all_ys, default=0)+node_h/2]
+        bounds = [min(all_xs, default=0) - node_w / 2,
+                  max(all_xs, default=0) + node_w / 2,
+                  min(all_ys, default=0) - node_h / 2,
+                  max(all_ys, default=0) + node_h / 2]
+
         edges_svg = ''.join(
             f'<path d="{self._netron_curve_path(points)}" fill="none" stroke="{color}" '
             'stroke-width="1.6" marker-end="url(#arrow)"/>' for points, color, _ in paths)
@@ -2248,29 +1962,42 @@ if(!rows.length){$('canvas-empty').hidden=false;$('detail-name').textContent='�
 
         for name in sorted(self.layer_row, key=self.node_order.__getitem__):
             row = self.layer_row[name]
-            image = self._svg_node(row.get('op_type', '?'), row)
+            node_body = self._svg_node(row.get('op_type', '?'), row)
             x, y = real_pos[name]
+            left, top = x - node_w / 2, y - node_h / 2
             nodes_svg.append(
-                f'<image href="{image}" x="{x-node_w/2:.1f}" y="{y-node_h/2:.1f}" '
-                f'width="{node_w:g}" height="{node_h:g}" data-i="{len(rows)}" class="node"/>')
+                f'<g class="node" data-i="{len(rows)}" data-x="{left:.1f}" data-y="{top:.1f}" '
+                f'data-w="{node_w:g}" data-h="{node_h:g}" '
+                f'transform="translate({left:.1f} {top:.1f})">{node_body}</g>')
+
             rows.append(dict(row, parents=self.parents.get(name, []), children=self.children.get(name, [])))
 
         svg = (
             '<svg id="svg" tabindex="0" aria-label="精度计算图" preserveAspectRatio="xMidYMid meet">\n'
-            '<defs><marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" '
+            '<defs><clipPath id="node-clip">'
+            f'<rect x="0" y="0" width="{node_w:g}" height="{node_h:g}" rx="12" ry="12"/>'
+            '</clipPath><marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" '
             'markerWidth="7" markerHeight="7" orient="auto">'
             '<path d="M0,0 L10,5 L0,10 z" fill="#666"/></marker></defs>\n'
-            + edges_svg + ''.join(nodes_svg) + '</svg>')
+            '<g id="pan-layer">' + edges_svg + ''.join(nodes_svg) + '</g></svg>')
         payload = dict(rows=rows, title=self.title, edges=len(paths), bounds=bounds,
                        euc_range=[self.euc_color_min, self.euc_color_max],
-                       pan_speed=self.pan_speed, io=self.io)
-        encoded = json.dumps(payload, ensure_ascii=False, default=float, allow_nan=False).replace('<', '\\u003c')
+                       pan_speed=self.pan_speed, io=self.io, tensor_viz=self.tensor_viz)
+        encoded = json.dumps(payload, ensure_ascii=False, default=float,
+                             allow_nan=False).replace('<', '\\u003c')
         parts = {'__TITLE__': html.escape(self.title), '__PAYLOAD__': encoded, '__SVG__': svg}
-        document = re.sub(r'__TITLE__|__PAYLOAD__|__SVG__', lambda match: parts[match[0]], self._REPORT_HTML)
+
+
+        REPORT_TEMPLATE_PATH = Path(__file__).with_name('accuracy_report_template.html')
+        report_template = REPORT_TEMPLATE_PATH.read_text(encoding='utf-8')
+
+        document = re.sub(r'__TITLE__|__PAYLOAD__|__SVG__', lambda match: parts[match[0]], report_template)
+        
         self.output_path.parent.mkdir(parents=True, exist_ok=True)
         self.output_path.write_text(document, encoding='utf-8')
-        print(f"Network analysis HTML saved to: {self.output_path}")
-        if show:
+        print(f'[AccuracyGraph] Network analysis HTML saved to: {self.output_path}.')
+
+        if show is True:
             import webbrowser
             webbrowser.open(self.output_path.resolve().as_uri())
 

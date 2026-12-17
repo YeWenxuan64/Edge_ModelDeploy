@@ -373,7 +373,7 @@ converter.do_hybrid_quantization(
 ```
 
 - 区域内节点使用 **FP16**，子图外保持 8-bit 量化（位宽固定，无额外参数）。
-- 内部走 `rknn.hybrid_quantization_step1/step2` 两步流程。
+- 内部走 `rknn.hybrid_quantization_step1/step2` 两步流程；step1 使用已 `load_onnx` 的实例生成 `.model/.data/.quantization.cfg`，step2 必须 release 后新建 `RKNN()` 实例并直接执行，不能再 `load_onnx`，否则报 `model already exists`。
 
 **对比：**
 
